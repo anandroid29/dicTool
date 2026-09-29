@@ -5,27 +5,28 @@ from collections import OrderedDict
 from pathlib import Path
 import queue
 import threading
-import time
 
 import cv2
 import numpy as np
 from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
-    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget,
+    QApplication, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget, QSplitter,
-    QStackedWidget,
+    QStackedWidget, QProgressDialog, QLineEdit,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from strainx.core.compact_field import CompactField, finite_values
 from strainx.core.parametric import ParametricSweep
-from strainx.core.stats import field_summary, robust_limits
+from strainx.core.stats import field_summary, robust_limits, curve_noise_summary
 from strainx.core.units import Calibration, LENGTH_UNIT_ORDER
 from strainx.ui import render
 from strainx.ui.components import ResultColorBar
+from strainx.ui.curve_noise_plot import CurveNoisePlot
 from strainx.ui.image_canvas import ImageCanvas
 from strainx.ui.parametric_plot_3d import ParametricPlot3D
 from strainx.ui.pages.results_page import _interpolate_between_subset_centres
@@ -76,6 +77,8 @@ class _ComparisonPanel(QFrame):
         self.origin = 0
         self.limits = (0.0, 1.0)
         self.cmap_name = DEFAULT_CMAP
+        self._stats_primary = ""
+        self._stats_secondary = ""
         self.setStyleSheet(
             f"QFrame#comparisonPanel{{background:{C_CARD};border:1px solid {C_BORDER};"
             "border-radius:4px;}QLabel{background:transparent;border:none;}")
@@ -84,6 +87,9 @@ class _ComparisonPanel(QFrame):
         layout.setContentsMargins(8, 6, 8, 6)
         layout.setSpacing(3)
         self.heading = QLabel()
+        self.heading.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Fixed)
+        self.heading.setMinimumWidth(0)
         self.heading.setStyleSheet(
             f"color:{C_TEXT};font-size:11px;font-weight:700;"
             "background:transparent;border:none;")
@@ -91,18 +97,15 @@ class _ComparisonPanel(QFrame):
 
         self.canvas = ImageCanvas()
         self.canvas.seed_enabled = False
-        self.canvas.setMinimumSize(280, 210)
+        self.canvas.show_cursor_readout = False
+        self.canvas.probe_corner_readout = True
+        self.set_probe_frozen(False)
+        self.canvas.setMinimumSize(220, 150)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
                                   QSizePolicy.Policy.Expanding)
-        self.canvas.cursor_moved.connect(self._show_probe)
         self.canvas.set_linked_view(True)
         layout.addWidget(self.canvas, 1)
 
-        self.probe = QLabel("Hover to probe · wheel zoom · middle-drag pan")
-        self.probe.setStyleSheet(
-            f"color:{C_TEXT2};font-size:9px;background:transparent;border:none;"
-            "font-family:'Cascadia Mono','Consolas',monospace;")
-        layout.addWidget(self.probe)
         self.stats = QLabel()
         self.stats.setWordWrap(True)
         self.stats.setStyleSheet(
@@ -119,7 +122,7 @@ class _ComparisonPanel(QFrame):
         self.title_text, self.unit = title, unit
         self.spacing, self.origin = int(spacing), int(origin)
         self.limits, self.cmap_name = limits, cmap_name
-        self.heading.setText(title)
+        self._update_heading_layout()
         self.heading.setToolTip(title)
         self.canvas.set_image(
             background.astype(np.float32) / 255.0,
@@ -127,37 +130,56 @@ class _ComparisonPanel(QFrame):
         self.canvas.set_result_overlay_rgba(overlay)
         summary = field_summary(values)
         if summary is None:
-            self.stats.setText("No finite values on this frame.")
+            self._stats_primary = "No finite values on this frame."
+            self._stats_secondary = ""
         else:
             suffix = f" {unit}" if unit else ""
-            self.stats.setText(
+            self._stats_primary = (
                 f"mean {summary['mean']:.5g}{suffix}   "
                 f"median {summary['median']:.5g}{suffix}   "
-                f"std {summary['std']:.4g}{suffix}\n"
+                f"std {summary['std']:.4g}{suffix}")
+            self._stats_secondary = (
                 f"P1–P99 {summary['p_low']:.4g}…{summary['p_high']:.4g}   "
                 f"points {summary['count']:,}   valid {coverage:.1%}   "
                 f"ZNSSD {corr:.5g}")
-        if self.canvas.probe_position is None:
-            self.probe.setText("Hover to probe · wheel zoom · middle-drag pan")
-        else:
-            self._show_probe(*self.canvas.probe_position, float("nan"))
+        self._update_stats_layout()
         self.canvas.probe_annotation = None
 
-    def _show_probe(self, x: int, y: int, _value: float) -> None:
-        if (self.values is None or x < 0 or y < 0 or
-                y >= self.values.shape[0] or x >= self.values.shape[1]):
-            self.probe.setText("Outside image")
-            return
-        value = _interpolate_between_subset_centres(
-            self.values, x, y, self.spacing, self.origin)
-        is_interpolated = bool(
-            (x - self.origin) % self.spacing or
-            (y - self.origin) % self.spacing)
-        suffix = " (interpolated)" if value is not None and is_interpolated else ""
-        shown = (f"{float(value):.6g} {self.unit}{suffix}"
-                 if value is not None else "no valid sample")
-        self.probe.setText(f"x={x}  y={y}  {shown}")
-        self.canvas.probe_position = (x, y)
+    def _update_stats_layout(self) -> None:
+        separator = "   " if self.width() >= 620 else "\n"
+        self.stats.setText(separator.join(
+            text for text in (self._stats_primary, self._stats_secondary)
+            if text))
+
+    def show_probe(self, coordinate) -> None:
+        text = None
+        if coordinate is not None and self.values is not None:
+            x, y = coordinate
+            value = _interpolate_between_subset_centres(
+                self.values, x, y, self.spacing, self.origin)
+            reading = (f"{value:.6g}" + (f" {self.unit}" if self.unit else "")
+                       if value is not None else "no valid sample")
+            text = f"x={x}  y={y}  {reading}"
+        if self.canvas.probe_annotation != text:
+            self.canvas.probe_annotation = text
+            self.canvas.update()
+
+    def set_probe_frozen(self, frozen, coordinate=None) -> None:
+        hint = "← / →: previous / next frame\nF: freeze point · R: release"
+        if frozen and coordinate is not None:
+            hint += f"\nPoint frozen at x={coordinate[0]}, y={coordinate[1]}"
+        self.canvas.controls_hint = hint
+        self.canvas.update()
+
+    def _update_heading_layout(self) -> None:
+        width = max(0, self.heading.width())
+        self.heading.setText(self.heading.fontMetrics().elidedText(
+            self.title_text, Qt.TextElideMode.ElideRight, width))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_heading_layout()
+        self._update_stats_layout()
 
 
 class ParametricResultsPage(QWidget):
@@ -169,6 +191,9 @@ class ParametricResultsPage(QWidget):
         self._panels: dict[int, _ComparisonPanel] = {}
         self._linked_state = None
         self._page_index = 0
+        self._row_splitters = []
+        self._column_sizes = []
+        self._row_sizes = []
         self._loaded_key, self._loaded = None, []
         self._global_ranges: dict[tuple, tuple[float, float]] = {}
         self._image_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
@@ -177,11 +202,13 @@ class ParametricResultsPage(QWidget):
         self._compute_thread = None
         self._compute_request = None
         self._compute_cancel = None
-        self._compute_started = 0.0
-        self._compute_display_second = -1
+        self._compute_completed = 0
+        self._compute_total = 0
+        self._compute_display_completed = -1
         self._compute_display_percent = -1
         self._compute_percent = 0
         self._compute_label = "Computing selected results"
+        self._compute_progress = None
         self._compute_poll = QTimer(self)
         self._compute_poll.setInterval(50)
         self._compute_poll.timeout.connect(self._poll_compute)
@@ -194,10 +221,42 @@ class ParametricResultsPage(QWidget):
         self._probe_plot_timer.timeout.connect(
             lambda: self._update_plot(self._loaded, self._selected()))
         self._plot_axes = None
-        self._fit_timer = QTimer(self)
-        self._fit_timer.setSingleShot(True)
-        self._fit_timer.timeout.connect(self._fit_all)
+        self._curve_noise_results = []
+        self._probe_frozen = False
+        self._latest_probe_coordinate = None
+        self._view_restore_timer = QTimer(self)
+        self._view_restore_timer.setSingleShot(True)
+        self._view_restore_timer.timeout.connect(self._restore_linked_view)
+        self._grid_shape_timer = QTimer(self)
+        self._grid_shape_timer.setSingleShot(True)
+        self._grid_shape_timer.timeout.connect(self._apply_grid_shape)
+        self._force_background_load = False
+        self._defer_next_sweep_load = False
         self._build_ui()
+        self._keyboard_shortcuts = []
+        for key, action in ((Qt.Key.Key_Left, lambda: self._step_frame(-1)),
+                            (Qt.Key.Key_Right, lambda: self._step_frame(1)),
+                            (Qt.Key.Key_F, lambda: self._set_probe_frozen(True)),
+                            (Qt.Key.Key_R, lambda: self._set_probe_frozen(False))):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.setAutoRepeat(key in (Qt.Key.Key_Left, Qt.Key.Key_Right))
+            shortcut.activated.connect(action)
+            self._keyboard_shortcuts.append(shortcut)
+        QApplication.instance().focusChanged.connect(self._update_keyboard_shortcuts)
+        self._update_keyboard_shortcuts()
+
+    def _update_keyboard_shortcuts(self, *_args):
+        focus = QApplication.focusWidget()
+        editing = False
+        if focus is not None and self.isAncestorOf(focus):
+            while focus is not None and focus is not self:
+                if isinstance(focus, (QLineEdit, QAbstractSpinBox, QComboBox)):
+                    editing = True
+                    break
+                focus = focus.parentWidget()
+        for shortcut in self._keyboard_shortcuts:
+            shortcut.setEnabled(not editing)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -249,21 +308,24 @@ class ParametricResultsPage(QWidget):
         self._columns = QSpinBox()
         self._columns.setRange(1, 6)
         self._columns.setValue(2)
-        self._columns.valueChanged.connect(self._columns_changed)
+        self._columns.setKeyboardTracking(False)
+        self._columns.setToolTip(
+            "Columns per page. Drag a vertical divider between cards to resize them.")
+        self._columns.valueChanged.connect(self._queue_grid_shape_change)
         select_row.addWidget(self._columns)
+        select_row.addWidget(QLabel("Rows:"))
+        self._rows = QSpinBox()
+        self._rows.setRange(1, 6)
+        self._rows.setValue(3)
+        self._rows.setKeyboardTracking(False)
+        self._rows.setToolTip(
+            "Rows per page. Drag a horizontal divider between rows to resize them.")
+        self._rows.valueChanged.connect(self._queue_grid_shape_change)
+        select_row.addWidget(self._rows)
         self._fit_all_button = QPushButton("Fit all")
         self._fit_all_button.setToolTip("Centre and fit every visible panel.")
         self._fit_all_button.clicked.connect(self._fit_all)
         select_row.addWidget(self._fit_all_button)
-        select_row.addWidget(QLabel("Panels:"))
-        self._panel_mode = QComboBox()
-        self._panel_mode.addItem("All", 0)
-        self._panel_mode.addItem("4 per page", 4)
-        self._panel_mode.addItem("6 per page", 6)
-        self._panel_mode.addItem("9 per page", 9)
-        self._panel_mode.setCurrentIndex(2)
-        self._panel_mode.currentIndexChanged.connect(self._panel_mode_changed)
-        select_row.addWidget(self._panel_mode)
         self._page_back = QPushButton("‹")
         self._page_back.setMinimumWidth(34)
         self._page_back.clicked.connect(lambda: self._change_page(-1))
@@ -428,7 +490,6 @@ class ParametricResultsPage(QWidget):
         self._summary_mode.addItem("ROI median", "median")
         self._summary_mode.currentIndexChanged.connect(
             lambda *_: self._update_plot(self._loaded, self._selected()))
-        side.addWidget(self._summary_mode)
         side.addWidget(self._cases, 0)
         side.addStretch(1)
         self._cache_note = QLabel(
@@ -446,9 +507,17 @@ class ParametricResultsPage(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setStyleSheet(f"background:{C_BG};border:none;")
         self._grid_host = QWidget()
-        self._grid = QGridLayout(self._grid_host)
-        self._grid.setContentsMargins(14, 14, 14, 14)
-        self._grid.setSpacing(12)
+        grid_host_layout = QVBoxLayout(self._grid_host)
+        grid_host_layout.setContentsMargins(14, 14, 14, 14)
+        grid_host_layout.setSpacing(0)
+        self._grid_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._grid_splitter.setChildrenCollapsible(False)
+        self._grid_splitter.setHandleWidth(7)
+        self._grid_splitter.setStyleSheet(
+            f"QSplitter::handle{{background:{C_BORDER};}}"
+            f"QSplitter::handle:hover{{background:{C_TEXT3};}}")
+        self._grid_splitter.splitterMoved.connect(self._row_splitter_moved)
+        grid_host_layout.addWidget(self._grid_splitter)
         self._empty_label = QLabel("No combinations match the selected variables.")
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_label.setStyleSheet(f"color:{C_TEXT2};font-size:13px;")
@@ -465,7 +534,53 @@ class ParametricResultsPage(QWidget):
         self._plot_stack.addWidget(self._plot_3d)
         self._probe_coordinate = None
         self._plot_stack.setMinimumHeight(150)
-        self._splitter.addWidget(self._plot_stack)
+        self._graph_area = QWidget()
+        self._graph_area.setObjectName("parametricGraphArea")
+        self._graph_area.setStyleSheet(
+            f"QWidget#parametricGraphArea{{background:{C_CARD};}}"
+            f"QLabel{{background:transparent;color:{C_TEXT};border:none;}}")
+        graph_layout = QVBoxLayout(self._graph_area)
+        graph_layout.setContentsMargins(8, 4, 8, 0)
+        graph_layout.setSpacing(3)
+        graph_controls = QHBoxLayout()
+        graph_controls.addWidget(QLabel("Graph metric:"))
+        graph_controls.addWidget(self._summary_mode)
+        self._curve_noise_toggle = QPushButton("Hide noise graph")
+        self._curve_noise_toggle.setCheckable(True)
+        self._curve_noise_toggle.setChecked(True)
+        self._curve_noise_toggle.setToolTip(
+            "RMS deviation of plotted readings from interpolation between their "
+            "immediate neighbours, divided by the absolute mean reading of "
+            "that line and multiplied by 100. Each "
+            "fixed-X and fixed-Y line gets its own score. Requires at least "
+            "3 consecutive readings; a zero or near-zero mean has no percentage. "
+            "Curvature can contribute; this is curve "
+            "jaggedness, not a measurement accuracy error.")
+        self._curve_noise_toggle.toggled.connect(self._toggle_noise_graph)
+        self._noise_readout = QLabel()
+        self._noise_readout.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                          QSizePolicy.Policy.Fixed)
+        self._noise_readout.setStyleSheet(
+            f"color:{C_TEXT};background:transparent;border:none;")
+        graph_controls.addWidget(self._noise_readout, 1)
+        self._graph_context = QLabel()
+        graph_controls.addWidget(self._graph_context)
+        graph_controls.addWidget(self._curve_noise_toggle)
+        graph_layout.addLayout(graph_controls)
+        graph_body = QHBoxLayout()
+        graph_body.setSpacing(8)
+        graph_body.addWidget(self._plot_stack, 1)
+        self._noise_graph_area = QWidget()
+        self._noise_graph_area.setFixedWidth(400)
+        noise_layout = QVBoxLayout(self._noise_graph_area)
+        noise_layout.setContentsMargins(0, 0, 0, 0)
+        noise_layout.setSpacing(2)
+        noise_layout.addWidget(QLabel("Curve noise (%) · normalized by each line's mean"))
+        self._noise_plot = CurveNoisePlot()
+        noise_layout.addWidget(self._noise_plot, 1)
+        graph_body.addWidget(self._noise_graph_area)
+        graph_layout.addLayout(graph_body, 1)
+        self._splitter.addWidget(self._graph_area)
         self._splitter.setSizes([650, 240])
         self._plot_sizes = [650, 240]
         right = QWidget()
@@ -561,11 +676,23 @@ class ParametricResultsPage(QWidget):
         if self._compute_cancel is not None:
             self._compute_cancel[0] = True
         self._compute_request = None
+        self._close_compute_progress()
+
+    def defer_next_sweep_load(self) -> None:
+        """Keep the first disk-backed frame load off the GUI thread."""
+        self._defer_next_sweep_load = True
 
     def set_sweep(self, sweep) -> None:
         if self._compute_cancel is not None:
             self._compute_cancel[0] = True
+        self._close_compute_progress()
         self._sweep = sweep
+        self._curve_noise_results = []
+        self._probe_coordinate = self._latest_probe_coordinate = None
+        self._probe_frozen = False
+        self._probe_plot_timer.stop()
+        for panel in self._panels.values():
+            panel.set_probe_frozen(False)
         self._calibration = getattr(sweep, "calibration", None) or getattr(
             getattr(self._wizard, "analysis", None), "calibration", None
         ) or Calibration()
@@ -578,7 +705,11 @@ class ParametricResultsPage(QWidget):
         self._pixel_size.blockSignals(False)
         self._compute_request = None
         self._loaded_key = None
-        self._linked_state = None
+        self._force_background_load = self._defer_next_sweep_load
+        self._defer_next_sweep_load = False
+        # Normalized image-space view shared by every comparison card. It is
+        # preserved across parameter, field, frame and grid-layout changes.
+        self._linked_state = (0.5, 0.5, 1.0)
         self._global_ranges.clear()
         self._image_cache.clear()
         self._cases.blockSignals(True)
@@ -739,6 +870,10 @@ class ParametricResultsPage(QWidget):
         if y_name and sender is not self._axis_x:
             self._fill_axis_range(self._axis_y_min, self._axis_y_max,
                                   self._sweep, y_name)
+        # A different parameter selection may need different cards and titles.
+        # Start its grid evenly; manual divider sizes remain adjustable afterward.
+        self._column_sizes = []
+        self._row_sizes = []
         self._update_fixed_visibility()
         self._selection_changed()
 
@@ -750,17 +885,26 @@ class ParametricResultsPage(QWidget):
         self._axis_y_values_label.setVisible(show_y_values)
         self._axis_y_range.setVisible(show_y_values)
 
-    def _columns_changed(self, *_args) -> None:
-        self._reflow()
-        self._request_fit_all()
+    def _queue_grid_shape_change(self, *_args) -> None:
+        # Coalesce paired edits and avoid rebuilding for transient spin-box
+        # text such as the empty value produced while Backspace is held.
+        self._grid_shape_timer.start(0)
 
-    def _request_fit_all(self) -> None:
-        self._fit_timer.start(0)
+    def _apply_grid_shape(self) -> None:
+        self._page_index = 0
+        self._column_sizes = []
+        self._row_sizes = []
+        self.refresh()
 
     def _fit_all(self) -> None:
         if self._sweep is None:
             return
         self._linked_state = (0.5, 0.5, 1.0)
+        self._restore_linked_view()
+
+    def _restore_linked_view(self) -> None:
+        if self._linked_state is None:
+            return
         for key in self._visible_keys():
             panel = self._panels.get(key)
             if panel is not None:
@@ -770,17 +914,17 @@ class ParametricResultsPage(QWidget):
         self._sidebar.setVisible(not collapsed)
         self._sidebar_toggle.setText(
             "Show parameters" if collapsed else "Hide parameters")
-        self._request_fit_all()
 
     def _set_plot_collapsed(self, collapsed: bool) -> None:
         if collapsed:
             self._plot_sizes = self._splitter.sizes()
         self._plot_stack.setVisible(not collapsed)
+        self._graph_area.setVisible(not collapsed)
         self._plot_toggle.setText("Show graph" if collapsed else "Hide graph")
+        self._update_inline_probes()
         if not collapsed:
             self._splitter.setSizes(self._plot_sizes)
             self._update_plot(self._loaded, self._selected())
-        self._request_fit_all()
 
     def _selected(self) -> list[tuple[int, int, int]]:
         if self._sweep is None:
@@ -953,7 +1097,8 @@ class ParametricResultsPage(QWidget):
         request = (self._sweep, tuple(selected), self._frame.value(),
                    self.current_field, coverage if need_global else None)
         self._compute_request = request
-        self._summary.setText("Computing selected results…")
+        if not any(span > 1 for _, _, span in selected):
+            self._summary.setText("Computing selected results…")
         if self._compute_thread is None:
             self._start_compute(request)
         elif request != self._running_request and self._compute_cancel is not None:
@@ -964,29 +1109,35 @@ class ParametricResultsPage(QWidget):
         cancel_flag = [False]
         self._compute_cancel = cancel_flag
         self._running_request = request
-        self._compute_started = time.monotonic()
-        self._compute_display_second = -1
+        self._compute_completed = 0
+        self._compute_display_completed = -1
         self._compute_display_percent = -1
         self._compute_percent = 0
         self._compute_label = (
-            "Evaluating temporal results" if any(
+            "Evaluating temporal span" if any(
                 span > 1 for _, _, span in selected) else
             "Computing sequence scale" if coverage is not None else
             "Loading plot data")
         total_jobs = len(selected) + (sum(
             max(0, sweep.frame_count - max(0, span - 1))
             for _, _, span in selected) if coverage is not None else 0)
+        self._compute_total = total_jobs
+        if any(span > 1 for _, _, span in selected):
+            self._show_compute_progress()
 
         def work():
             completed = 0
             last_reported = -1.0
+            last_reported_completed = -1
 
             def report(fraction):
-                nonlocal last_reported
+                nonlocal last_reported, last_reported_completed
                 overall = (completed + max(0.0, min(1.0, float(fraction)))) / max(1, total_jobs)
-                if overall - last_reported >= 0.005 or overall >= 1.0:
-                    self._compute_progress_queue.put((request, overall))
+                if (completed != last_reported_completed or
+                        overall - last_reported >= 0.005 or overall >= 1.0):
+                    self._compute_progress_queue.put((request, overall, completed))
                     last_reported = overall
+                    last_reported_completed = completed
 
             def done():
                 nonlocal completed
@@ -1009,29 +1160,71 @@ class ParametricResultsPage(QWidget):
         self._compute_thread.start()
         self._compute_poll.start()
 
+    def _show_compute_progress(self) -> None:
+        """Show temporal work separately from the compact top-bar summary."""
+        self._close_compute_progress()
+        progress = QProgressDialog(
+            f"Computed frames: 0 / {self._compute_total}",
+            "Cancel", 0, 100, self)
+        progress.setWindowTitle("Evaluating temporal span")
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumWidth(430)
+        progress.setValue(0)
+        progress.canceled.connect(self._cancel_compute)
+        self._compute_progress = progress
+        progress.show()
+
+    def _cancel_compute(self) -> None:
+        if self._compute_cancel is not None:
+            self._compute_cancel[0] = True
+        self._compute_request = None
+
+    def _close_compute_progress(self) -> None:
+        progress = self._compute_progress
+        self._compute_progress = None
+        if progress is not None:
+            try:
+                progress.canceled.disconnect(self._cancel_compute)
+            except (TypeError, RuntimeError):
+                pass
+            progress.close()
+            progress.deleteLater()
+
     def _poll_compute(self) -> None:
         while True:
             try:
-                progress_request, fraction = self._compute_progress_queue.get_nowait()
+                progress_request, fraction, completed = (
+                    self._compute_progress_queue.get_nowait())
             except queue.Empty:
                 break
             if progress_request == self._running_request:
+                self._compute_completed = max(self._compute_completed, completed)
                 self._compute_percent = max(
                     self._compute_percent, min(100, int(100 * fraction)))
         try:
             request, loaded, limits, error = self._compute_queue.get_nowait()
         except queue.Empty:
-            elapsed = int(time.monotonic() - self._compute_started)
-            if (elapsed != self._compute_display_second or
+            if (self._compute_completed != self._compute_display_completed or
                     self._compute_percent != self._compute_display_percent):
-                self._compute_display_second = elapsed
+                self._compute_display_completed = self._compute_completed
                 self._compute_display_percent = self._compute_percent
-                self._summary.setText(
-                    f"{self._compute_label}… ~{self._compute_percent}% · "
-                    f"{elapsed}s elapsed")
+                if self._compute_progress is not None:
+                    self._compute_progress.setValue(self._compute_percent)
+                    self._compute_progress.setLabelText(
+                        f"Computed frames: {self._compute_completed} / "
+                        f"{self._compute_total}")
+                else:
+                    self._summary.setText(
+                        f"{self._compute_label}… "
+                        f"{self._compute_completed}/{self._compute_total} "
+                        f"frames · ~{self._compute_percent}%")
             return
         self._compute_thread = None
         self._compute_cancel = None
+        self._close_compute_progress()
         if request != self._compute_request:
             if self._compute_request is None:
                 self._compute_poll.stop()
@@ -1135,37 +1328,103 @@ class ParametricResultsPage(QWidget):
     def _reflow(self, *_args) -> None:
         if self._sweep is None:
             return
-        while self._grid.count():
-            self._grid.takeAt(0)
+        while self._grid_splitter.count():
+            child = self._grid_splitter.widget(0)
+            child.setParent(None)
+            if isinstance(child, QSplitter):
+                live_panels = set(self._panels.values())
+                while child.count():
+                    widget = child.widget(0)
+                    widget.setParent(None)
+                    if widget not in live_panels:
+                        widget.deleteLater()
+                child.deleteLater()
+            elif child is not self._empty_label:
+                child.deleteLater()
+        self._row_splitters = []
         columns = self._columns.value()
+        row_count = self._rows.value()
         selected = self._selected()
-        limit = int(self._panel_mode.currentData() or 0)
-        pages = max(1, (len(selected) + limit - 1) // limit) if limit else 1
+        limit = max(1, columns * row_count)
+        pages = max(1, (len(selected) + limit - 1) // limit)
         self._page_index = max(0, min(self._page_index, pages - 1))
         self._page_text.setText(f"Page {self._page_index + 1} / {pages}")
         self._page_back.setEnabled(self._page_index > 0)
         self._page_forward.setEnabled(self._page_index + 1 < pages)
-        visible_keys = (selected if not limit else
-                        selected[self._page_index * limit:
-                                 (self._page_index + 1) * limit])
+        visible_keys = selected[self._page_index * limit:
+                                (self._page_index + 1) * limit]
         self._empty_label.setVisible(not selected)
         if not selected:
-            self._grid.addWidget(self._empty_label, 0, 0)
-        for position, key in enumerate(visible_keys):
-            panel = self._panels.get(key)
-            if panel is not None:
-                panel.show()
-                self._grid.addWidget(panel, position // columns, position % columns)
+            self._grid_splitter.addWidget(self._empty_label)
+        else:
+            for row_start in range(0, len(visible_keys), columns):
+                row_splitter = QSplitter(Qt.Orientation.Horizontal)
+                row_splitter.setChildrenCollapsible(False)
+                row_splitter.setHandleWidth(7)
+                row_splitter.setStyleSheet(
+                    f"QSplitter::handle{{background:{C_BORDER};}}"
+                    f"QSplitter::handle:hover{{background:{C_TEXT3};}}")
+                row_splitter.splitterMoved.connect(
+                    lambda _pos, _index, splitter=row_splitter:
+                    self._column_splitter_moved(splitter))
+                for key in visible_keys[row_start:row_start + columns]:
+                    panel = self._panels.get(key)
+                    if panel is not None:
+                        panel.show()
+                        row_splitter.addWidget(panel)
+                while row_splitter.count() < columns:
+                    placeholder = QWidget()
+                    placeholder.setObjectName("comparisonGridPlaceholder")
+                    placeholder.setStyleSheet(
+                        "QWidget#comparisonGridPlaceholder{"
+                        "background:transparent;border:none;}")
+                    row_splitter.addWidget(placeholder)
+                self._row_splitters.append(row_splitter)
+                self._grid_splitter.addWidget(row_splitter)
+
+            for splitter in self._row_splitters:
+                if (self._column_sizes and
+                        len(self._column_sizes) >= splitter.count()):
+                    splitter.setSizes(self._column_sizes[:splitter.count()])
+                else:
+                    splitter.setSizes([1] * splitter.count())
+            if (self._row_sizes and
+                    len(self._row_sizes) == self._grid_splitter.count()):
+                self._grid_splitter.setSizes(self._row_sizes)
+            else:
+                self._grid_splitter.setSizes(
+                    [1] * self._grid_splitter.count())
         visible = set(visible_keys)
         for index, panel in self._panels.items():
             panel.setVisible(index in visible)
+        # Splitter/layout geometry is finalized after this call returns. Apply
+        # the normalized view once more afterward so reparenting or resizing a
+        # card cannot alter its image-space center.
+        self._view_restore_timer.start(0)
+
+    def _column_splitter_moved(self, source: QSplitter) -> None:
+        sizes = source.sizes()
+        if not sizes:
+            return
+        self._column_sizes = sizes
+        for splitter in self._row_splitters:
+            if splitter is source or splitter.count() > len(sizes):
+                continue
+            splitter.setSizes(sizes[:splitter.count()])
+
+    def _row_splitter_moved(self, *_args) -> None:
+        self._row_sizes = self._grid_splitter.sizes()
 
     def refresh(self, *_args) -> None:
         if self._sweep is None:
             return
         selected = self._selected()
         if selected:
-            minimum_frame = min(key[2] for key in selected) - 1
+            # Every visible temporal comparison needs enough preceding frames.
+            # Use the longest selected span so the shared frame is valid for all.
+            minimum_frame = min(
+                self._sweep.frame_count - 1,
+                max(key[2] for key in selected) - 1)
             if self._frame.minimum() != minimum_frame:
                 self._frame.blockSignals(True)
                 self._frame.setRange(minimum_frame, self._sweep.frame_count - 1)
@@ -1186,8 +1445,10 @@ class ParametricResultsPage(QWidget):
                        global_key not in self._global_ranges)
         need_temporal = (any(span > 1 for _, _, span in selected) and
                          loaded_key != self._loaded_key)
-        need_plot_load = len(selected) >= 8 and loaded_key != self._loaded_key
+        need_plot_load = ((self._force_background_load or len(selected) >= 8)
+                          and loaded_key != self._loaded_key)
         if need_temporal or need_global or need_plot_load:
+            self._force_background_load = False
             self._request_compute(selected, need_global=need_global)
             return
         if self._compute_thread is not None:
@@ -1208,7 +1469,6 @@ class ParametricResultsPage(QWidget):
         is_strain = field in getattr(
             self._sweep, "DERIVED_FIELDS", self._sweep.STRAIN_FIELDS)
         visible_keys = self._visible_keys(selected)
-        created_panel = False
         below = above = total = 0
         for key, values, image_path in loaded:
             if key not in visible_keys:
@@ -1226,8 +1486,10 @@ class ParametricResultsPage(QWidget):
                 mark_out_of_range=self._flag_clipped.isChecked())
             rgb = render.alpha_over(render.gray_to_rgb(background), overlay)
             title = case.label
-            if temporal_span > 1:
-                title += (f"  ·  temporal span {temporal_span} frames "
+            if (temporal_span > 1 or "temporal" in (
+                    self._axis_x.currentData(), self._axis_y.currentData())):
+                span_unit = "frame" if temporal_span == 1 else "frames"
+                title += (f"  ·  temporal span {temporal_span} {span_unit} "
                           + ("· Insufficient temporal history"
                              if frame + 1 < temporal_span else
                              f"ending at frame {frame + 1}"))
@@ -1243,13 +1505,13 @@ class ParametricResultsPage(QWidget):
                     lambda x, y, _v, source=key:
                     self._linked_probe(source, x, y))
                 self._panels[key] = panel
-                created_panel = True
             panel.update_content(
                 title=title, values=values, background=background,
                 overlay=overlay, rgb=rgb, limits=limits, cmap_name=cmap,
                 unit=unit, coverage=case.mean_valid_fraction,
                 corr=case.median_corr, spacing=case.grid_spacing,
                 origin=case.subset_radius)
+            panel.set_probe_frozen(self._probe_frozen, self._probe_coordinate)
             if self._linked_state is not None:
                 panel.canvas.set_view_state(self._linked_state)
         self._shared_colorbar.update_bar(
@@ -1258,26 +1520,17 @@ class ParametricResultsPage(QWidget):
         self._colorbar_row.show()
         self._update_plot(loaded, selected)
         self._reflow()
-        if created_panel and self._linked_state is None:
-            self._request_fit_all()
+        self._update_inline_probes()
 
     def _visible_keys(self, selected=None):
         selected = self._selected() if selected is None else selected
-        limit = int(self._panel_mode.currentData() or 0)
-        if not limit:
-            return set(selected)
+        limit = max(1, self._columns.value() * self._rows.value())
         start = self._page_index * limit
         return set(selected[start:start + limit])
-
-    def _panel_mode_changed(self, *_args) -> None:
-        self._page_index = 0
-        self.refresh()
-        self._request_fit_all()
 
     def _change_page(self, delta: int) -> None:
         self._page_index = max(0, self._page_index + int(delta))
         self.refresh()
-        self._request_fit_all()
 
     def _linked_view_changed(self, x: float, y: float, zoom: float) -> None:
         self._linked_state = (x, y, zoom)
@@ -1287,15 +1540,34 @@ class ParametricResultsPage(QWidget):
                 continue
             panel.canvas.set_view_state(self._linked_state)
 
-    def _linked_probe(self, source: int, x: int, y: int) -> None:
-        self._probe_coordinate = (int(x), int(y))
-        visible = self._visible_keys()
-        for index, panel in self._panels.items():
-            if index == source or index not in visible or panel.values is None:
-                continue
-            panel._show_probe(x, y, float("nan"))
+    def _linked_probe(self, _source: int, x: int, y: int) -> None:
+        self._latest_probe_coordinate = (int(x), int(y))
+        if self._probe_frozen:
+            return
+        self._probe_coordinate = self._latest_probe_coordinate
+        if self._plot_toggle.isChecked():
+            self._update_inline_probes()
+            return
         if self._summary_mode.currentData() == "probe":
             self._probe_plot_timer.start()
+
+    def _set_probe_frozen(self, frozen):
+        if self._sweep is None or (frozen and self._probe_coordinate is None):
+            return
+        self._probe_frozen = frozen
+        if not frozen and self._latest_probe_coordinate is not None:
+            self._probe_coordinate = self._latest_probe_coordinate
+        self._probe_plot_timer.stop()
+        for panel in self._panels.values():
+            panel.set_probe_frozen(frozen, self._probe_coordinate)
+        self._update_inline_probes()
+        self._update_plot(self._loaded, self._selected())
+
+    def _update_inline_probes(self) -> None:
+        coordinate = self._probe_coordinate if self._plot_toggle.isChecked() else None
+        visible = self._visible_keys()
+        for key, panel in self._panels.items():
+            panel.show_probe(coordinate if key in visible else None)
 
     def _update_plot(self, loaded, selected) -> None:
         if self._sweep is None or self._plot_toggle.isChecked():
@@ -1333,6 +1605,7 @@ class ParametricResultsPage(QWidget):
             y_key = self._axis_y.currentData()
             y = variables[y_key] if y_key is not None else None
             points.append((x, y, scalar * factor))
+        self._update_curve_noise(points, selected, unit)
         field_label = PARAMETRIC_FIELDS[self.current_field][0]
         title = (f"{field_label} · "
                  f"{self._summary_mode.currentText()} · frame "
@@ -1352,11 +1625,7 @@ class ParametricResultsPage(QWidget):
             return
 
         self._plot_stack.setCurrentWidget(self._plot_canvas)
-        if self._plot_axes is None:
-            self._plot_axes = self._plot_figure.add_subplot(111)
-        else:
-            self._plot_axes.clear()
-        axes = self._plot_axes
+        axes = self._prepare_plot_axes(1)[0]
         if points:
             points.sort(key=lambda item: (item[0], item[1] or 0))
             grouped = {}
@@ -1383,6 +1652,127 @@ class ParametricResultsPage(QWidget):
             axes.text(0.5, 0.5, "No finite values for this selection",
                       ha="center", va="center", transform=axes.transAxes)
         self._plot_canvas.draw_idle()
+
+    def _prepare_plot_axes(self, count):
+        if len(self._plot_figure.axes) != count:
+            self._plot_figure.clear()
+            self._plot_figure.subplots(1, count, squeeze=False)
+        self._plot_figure.set_facecolor(C_CARD)
+        self._plot_figure.subplots_adjust(
+            left=0.07, right=0.98, bottom=0.22, top=0.77, wspace=0.28)
+        if self._plot_figure._suptitle is not None:
+            self._plot_figure._suptitle.set_text("")
+        axes = self._plot_figure.axes
+        self._plot_axes = axes[0]
+        for axis in axes:
+            axis.clear()
+            axis.set_facecolor(C_CARD)
+            axis.tick_params(colors=C_TEXT2, labelsize=8)
+            axis.xaxis.label.set_color(C_TEXT)
+            axis.yaxis.label.set_color(C_TEXT)
+            axis.title.set_color(C_TEXT)
+            for spine in axis.spines.values():
+                spine.set_color(C_BORDER)
+        return axes
+
+    def _toggle_noise_graph(self, visible):
+        self._curve_noise_toggle.setText(
+            "Hide noise graph" if visible else "Show noise graph")
+        self._update_plot(self._loaded, self._selected())
+
+    def _update_curve_noise(self, points, selected, unit):
+        self._curve_noise_results = []
+        self._noise_readout.clear()
+        self._graph_context.clear()
+        self._noise_graph_area.setVisible(self._curve_noise_toggle.isChecked())
+        self._noise_plot.set_series([])
+        if not self._curve_noise_toggle.isChecked():
+            return
+        if not points:
+            self._noise_readout.setText(
+                "Curve noise: hover a valid point" if
+                self._summary_mode.currentData() == "probe" else
+                "Curve noise: no readings")
+            self._noise_plot.set_series([], self._noise_readout.text())
+            return
+        x_key, y_key = self._axis_x.currentData(), self._axis_y.currentData()
+        coordinates = set()
+        for case_index, window, span in selected:
+            case = self._sweep.cases[case_index]
+            variables = {"radius": case.subset_radius, "grid": case.grid_spacing,
+                         "window": window, "temporal": span}
+            coordinates.add((variables[x_key], variables[y_key] if y_key else None))
+        grouped = {}
+        for x, y, value in points:
+            grouped.setdefault((x, y), []).append(value)
+        readings = {coordinate: float(np.mean(values))
+                    for coordinate, values in grouped.items()}
+        directions = (0, 1) if y_key else (0,)
+        for direction in directions:
+            fixed_values = sorted({coordinate[1 - direction]
+                                   for coordinate in coordinates},
+                                  key=lambda value: value or 0)
+            for fixed in fixed_values:
+                curve_coordinates = sorted(
+                    (coordinate for coordinate in coordinates
+                     if coordinate[1 - direction] == fixed),
+                    key=lambda coordinate: coordinate[direction])
+                summary = curve_noise_summary(
+                    [coordinate[direction] for coordinate in curve_coordinates],
+                    [readings.get(coordinate, np.nan)
+                     for coordinate in curve_coordinates])
+                self._curve_noise_results.append((direction, fixed, summary))
+        available = [summary for _, _, summary in self._curve_noise_results
+                     if summary is not None]
+        self._noise_readout.setToolTip(self._curve_noise_toggle.toolTip())
+        self._render_noise_graph(unit, bool(y_key))
+        if not y_key:
+            summary = available[0] if available else None
+            if summary is None:
+                self._noise_readout.setText("Curve noise: requires 3 consecutive readings")
+            else:
+                score = (f"{summary['percent']:.3g}%" if summary['percent'] is not None
+                         else "— (zero or near-zero mean)")
+                self._noise_readout.setText(
+                    f"Curve noise: {score} · RMS {summary['rms']:.3g} {unit} · "
+                    f"mean {summary['mean']:.3g} {unit}")
+            return
+        percentages = [s['percent'] for s in available if s['percent'] is not None]
+        self._noise_readout.setText(
+            f"Curve noise: {min(percentages):.3g}%–{max(percentages):.3g}%"
+            if percentages else
+            "Curve noise: — (zero or near-zero means)" if available else
+            "Curve noise: requires 3 consecutive readings per line")
+
+    def _render_noise_graph(self, unit, has_y_axis):
+        series = []
+        for direction, fixed, summary in self._curve_noise_results:
+            fixed_axis = self._axis_y if direction == 0 else self._axis_x
+            varying_axis = self._axis_x if direction == 0 else self._axis_y
+            fixed_unit = "frames" if fixed_axis.currentData() == "temporal" else "px"
+            tooltip = f"Across {varying_axis.currentText()}. "
+            if has_y_axis:
+                tooltip += f"Fixed {fixed_axis.currentText()}={fixed:g} {fixed_unit}. "
+            if summary:
+                tooltip += (f"{summary['count']} readings, {summary['neighbourhoods']} "
+                            f"valid neighbourhoods. RMS deviation={summary['rms']:.6g} "
+                            f"{unit}; mean reading={summary['mean']:.6g} {unit}. ")
+                tooltip += (f"Noise=100 × RMS / |mean| = {summary['percent']:.6g}%."
+                            if summary['percent'] is not None else
+                            "Percentage unavailable: mean is zero or near zero.")
+            else:
+                tooltip += "Requires at least 3 consecutive finite readings."
+            if len(series) <= direction:
+                series.append({
+                    'xlabel': (f"{fixed_axis.currentText()} [{fixed_unit}]"
+                               if has_y_axis else ""),
+                    'points': []})
+            series[direction]['points'].append({
+                'x': fixed if has_y_axis else 0,
+                'percent': summary['percent'] if summary else None,
+                'tooltip': tooltip,
+                'single_curve': not has_y_axis})
+        self._noise_plot.set_series(series)
 
     def _export_rgb(self, case_index: int) -> np.ndarray | None:
         panel = self._panels.get(case_index)

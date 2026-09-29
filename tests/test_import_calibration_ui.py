@@ -17,7 +17,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from PyQt6.QtCore import QPointF, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QLabel
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QDialogButtonBox, QLabel, QProgressBar,
+)
 
 from strainx.core.units import Calibration
 from strainx.core.analysis import DICAnalysis
@@ -67,6 +69,17 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertIn("SEQUENCE", text)
         self.assertIn("SESSION", text)
         self.assertEqual(page._next_btn.text(), "Continue to ROI")
+        page.close()
+
+    def test_welcome_status_labels_have_transparent_backgrounds(self):
+        wizard = SimpleNamespace(analysis=SimpleNamespace(), go_roi=lambda: None)
+        page = WelcomePage(wizard)
+
+        self.assertIn("QWidget#welcomePage{background:", page.styleSheet())
+        for label in page._status_box.findChildren(QLabel):
+            style = label.styleSheet().replace(" ", "")
+            self.assertIn("background:transparent", style)
+
         page.close()
 
     def test_video_importer_prefills_and_writes_pixel_mapping(self):
@@ -166,6 +179,17 @@ class ImportCalibrationUITests(unittest.TestCase):
 
         wizard = Wizard(analysis)
         page = ParamsPage(wizard)
+        self.assertEqual(
+            (page._field_radius.width(), page._field_radius.height()),
+            (104, 30))
+
+        wizard.analysis_mode = "parametric"
+        page.on_enter()
+        self.assertEqual(
+            (page._field_radius.width(), page._field_radius.height()),
+            (270, 48))
+        wizard.analysis_mode = None
+
         page._sp_strain.setValue(31)
         page._sp_maxiter.setValue(65)
         page._sp_tol.setValue(0.002)
@@ -571,6 +595,26 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertEqual(wizard.results_opened, 1)
         self.assertIsNone(page._thread)
         self.assertIsNone(page._worker)
+        page.close()
+
+    def test_analysis_page_uses_one_progress_bar_and_timestamped_logs(self):
+        wizard = SimpleNamespace(analysis=SimpleNamespace(results=[]))
+        page = AnalysisPage(wizard)
+
+        self.assertEqual(len(page.findChildren(QProgressBar)), 1)
+        self.assertEqual(page._log_toggle.text(), "Show logs")
+        self.assertEqual(
+            (page._elapsed_lbl.width(), page._elapsed_lbl.height()),
+            (150, 74))
+
+        page._on_progress(0.25, 0.90, "Initializing GPU solver")
+        self.assertEqual(page._process_pbar.value(), 250)
+        self.assertRegex(
+            page._log.toPlainText(),
+            r"^\[\d{2}:\d{2}:\d{2}\] Initializing GPU solver$")
+
+        page._log_toggle.setChecked(True)
+        self.assertEqual(page._log_toggle.text(), "Hide logs")
         page.close()
 
     def test_wizard_moves_from_analysis_to_results_after_worker_exit(self):

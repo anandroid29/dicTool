@@ -1,4 +1,6 @@
 *.png
+!docs/external-testing-trends.png
+!docs/frame13-common-scale.png
 *.json
 *.zip
 .idea/
@@ -26,3 +28,6 @@ Lab Data/
 !tests/test_hover_interpolation.py
 !tests/test_compact_units.py
 !tests/test_hdf5_loading.py
+*.png
+*.docx
+*.xlsx

@@ -657,7 +657,9 @@ class ParametricSweep:
             include_strain=(field == "Eeff_gl"),
             include_rate=(field == "Eeff_rate"),
             cancel_flag=cancel_flag, progress_cb=progress_cb)
-        fields = self._compact_temporal_fields(result)
+        fields = self._compact_temporal_fields(
+            result, include_rate=(field == "Eeff_rate"),
+            include_strain=(field == "Eeff_gl"))
         if field not in fields:
             raise ValueError(f"{field} is unavailable for temporal averages.")
         self._save_temporal_disk(case, frame, strain_window, span, fields)
@@ -666,7 +668,9 @@ class ParametricSweep:
         return fields[field], self._temporal_image_path(case, frame)
 
     @staticmethod
-    def _compact_temporal_fields(result) -> dict[str, CompactField]:
+    def _compact_temporal_fields(result, *, include_rate: bool = True,
+                                 include_strain: bool = True
+                                 ) -> dict[str, CompactField]:
         names = {
             "u": "u", "v": "v", "magnitude": "mag_inc",
             "Vx": "Vx", "Vy": "Vy", "Veff": "Veff",
@@ -675,6 +679,10 @@ class ParametricSweep:
         }
         fields = {alias: getattr(result, target) for alias, target in names.items()
                   if getattr(result, target, None) is not None}
+        if not include_rate:
+            fields.pop("Eeff_rate", None)
+        if not include_strain:
+            fields.pop("Eeff_gl", None)
         if "valid" in fields:
             mask = fields["valid"]
             indices = (mask.indices if hasattr(mask, "indices") else
@@ -752,6 +760,19 @@ class ParametricSweep:
     def _temporal_cache_path(case: ParametricCase) -> Path:
         return case.path.with_name(case.path.stem + ".temporal.h5")
 
+    @staticmethod
+    def _temporal_field_ready(group: h5py.Group, name: str) -> bool:
+        if name not in group or "indices" not in group[name] or \
+                "values" not in group[name]:
+            return False
+        if name in ("Eeff_rate", "Eeff_gl"):
+            # Older sidecars could contain empty placeholders written during a
+            # velocity-only request. Nonempty legacy results are unambiguous;
+            # empty results need an explicit computed marker.
+            return (bool(group.attrs.get(f"computed_{name}", False)) or
+                    group[name]["indices"].size > 0)
+        return True
+
     def _temporal_disk_has_fields(self, case: ParametricCase, frame: int,
                                   window: int, span: int,
                                   names: tuple[str, ...]) -> bool:
@@ -768,8 +789,8 @@ class ParametricSweep:
                         stat.st_mtime_ns or key not in handle):
                     return False
                 group = handle[key]
-                return all(name in group and "indices" in group[name] and
-                           "values" in group[name] for name in names)
+                return all(self._temporal_field_ready(group, name)
+                           for name in names)
         except (OSError, KeyError, ValueError):
             return False
 
@@ -788,7 +809,7 @@ class ParametricSweep:
                         stat.st_mtime_ns):
                     return None
                 group = handle[key]
-                if field not in group:
+                if not self._temporal_field_ready(group, field):
                     return None
                 data = group[field]
                 shape = tuple(int(value) for value in data.attrs["shape"])
@@ -825,14 +846,20 @@ class ParametricSweep:
                     handle.attrs["source_mtime_ns"] = stat.st_mtime_ns
                     parent = handle.require_group(key)
                     for name, value in fields.items():
-                        if not isinstance(value, CompactField) or name in parent:
+                        if not isinstance(value, CompactField):
                             continue
+                        if name in parent:
+                            if self._temporal_field_ready(parent, name):
+                                continue
+                            del parent[name]
                         data = parent.create_group(name)
                         data.attrs["shape"] = np.asarray(value.shape, np.int64)
                         data.create_dataset("indices", data=value.indices,
                                             compression="gzip", compression_opts=4)
                         data.create_dataset("values", data=value.values,
                                             compression="gzip", compression_opts=4)
+                        if name in ("Eeff_rate", "Eeff_gl"):
+                            parent.attrs[f"computed_{name}"] = True
                     handle.flush()
         except (OSError, ValueError):
             if strict:

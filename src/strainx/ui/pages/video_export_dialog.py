@@ -168,8 +168,8 @@ class _PanelEditor(QWidget):
         lay.addWidget(self.colorbar, 7, 2, 1, 2)
 
         self.setStyleSheet(
-            f"QLabel {{ color:{_C_TEXT2}; font-size:11px; }} "
-            f"QWidget {{ background:{_C_SURFACE}; }}")
+            f"QWidget {{ background:{_C_SURFACE}; }} "
+            f"QLabel {{ background:transparent; color:{_C_TEXT2}; font-size:11px; }}")
         self._update_colour_swatch()
         self._sync_enabled()
 

@@ -103,7 +103,7 @@ class ImageSequenceImporterDialog(QDialog):
         self.setModal(True)
         self.setStyleSheet(f"""
             QDialog {{ background:{_BG}; }}
-            QLabel {{ color:{_TEXT}; font-size:11px; }}
+            QLabel {{ background:transparent; color:{_TEXT}; font-size:11px; }}
             QGroupBox {{ color:{_TEXT2}; font-size:10px; font-weight:700;
                 border:1px solid {_BORDER}; border-radius:3px;
                 margin-top:8px; padding-top:12px; }}

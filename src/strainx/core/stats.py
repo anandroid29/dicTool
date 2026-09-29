@@ -8,9 +8,9 @@ fraction of a percent. Those points are a small fraction of the field and they
 are not signal, but they dominate any statistic built on extremes -- min, max,
 and the colour limits derived from them.
 
-Everything here is therefore either explicitly robust (percentile-based, so a
-bounded fraction of bad points cannot move the answer) or explicitly labelled
-as a true extreme. Nothing modifies the data; these only describe it.
+Field summaries distinguish robust percentiles from true extremes. Curve noise
+also reports the RMS deviation from neighbour interpolation along a parameter
+axis. Nothing modifies the data; these statistics only describe it.
 
 This lives in core rather than beside the renderer because both the display
 layer and the analysis layer need the same definitions, and core must not
@@ -27,6 +27,45 @@ from .compact_field import finite_values
 # Below this many points a percentile is not meaningfully different from the
 # extremes it is meant to guard against, so the true range is used instead.
 MIN_SAMPLES_FOR_PERCENTILE = 20
+
+
+def curve_noise_summary(x, values) -> Optional[dict]:
+    """RMS deviation from neighbour interpolation along a parameter curve.
+
+    Each interior reading is compared with linear interpolation between its
+    immediate neighbours, respecting uneven parameter spacing. Missing readings
+    break the neighbourhood. Constant/linear trends contribute zero; curvature
+    and outliers can contribute, so this measures jaggedness, not uncertainty or
+    accuracy. Normalize by the absolute arithmetic mean of this line's finite
+    readings. A zero or numerically near-zero mean leaves the percentage
+    unavailable, while retaining the RMS deviation and mean.
+    """
+    x, values = np.asarray(x, dtype=np.float64), np.asarray(values, dtype=np.float64)
+    if x.ndim != 1 or values.ndim != 1 or x.size != values.size:
+        raise ValueError("Curve coordinates and values must be matching 1-D arrays.")
+    order = np.argsort(x)
+    x, values = x[order], values[order]
+    finite = np.isfinite(x) & np.isfinite(values)
+    if x.size < 3:
+        return None
+    good = (finite[:-2] & finite[1:-1] & finite[2:] &
+            (x[1:-1] > x[:-2]) & (x[2:] > x[1:-1]))
+    if not good.any():
+        return None
+    left, center, right = x[:-2][good], x[1:-1][good], x[2:][good]
+    weight = (center - left) / (right - left)
+    prediction = (1.0 - weight) * values[:-2][good] + weight * values[2:][good]
+    residual = values[1:-1][good] - prediction
+    rms = float(np.sqrt(np.mean(residual ** 2)))
+    mean = float(np.mean(values[finite]))
+    tolerance = np.finfo(np.float64).eps * max(float(np.max(np.abs(values[finite]))),
+                                             1e-30) * 32
+    if rms <= tolerance:
+        rms = 0.0
+    percent = (100.0 * rms / abs(mean)
+               if np.isfinite(mean) and abs(mean) > tolerance else None)
+    return {"rms": rms, "percent": percent, "mean": mean,
+            "count": int(finite.sum()), "neighbourhoods": int(good.sum())}
 
 
 def robust_limits(values: np.ndarray,

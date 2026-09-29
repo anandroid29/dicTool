@@ -203,7 +203,11 @@ class WelcomePage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        self.setStyleSheet(f"background:{_C_BG};")
+        self.setObjectName("welcomePage")
+        self.setStyleSheet(
+            f"QWidget#welcomePage{{background:{_C_BG};}}"
+            "QWidget#welcomePage QLabel{background:transparent;}"
+        )
 
         hero = QWidget()
         hero.setObjectName("welcomeHero")
@@ -311,19 +315,22 @@ class WelcomePage(QWidget):
         status_title = QLabel("DATASET READY")
         status_title.setStyleSheet(
             "color:#74a6c9; font-size:9px; font-weight:700; "
-            "letter-spacing:1px; border:none;")
+            "letter-spacing:1px; background:transparent; border:none;")
         status_lay.addWidget(status_title)
 
         self._status_ref = QLabel("")
-        self._status_ref.setStyleSheet(f"color:{_C_TEXT}; font-size:12px; border:none;")
+        self._status_ref.setStyleSheet(
+            f"color:{_C_TEXT}; font-size:12px; background:transparent; border:none;")
         status_lay.addWidget(self._status_ref)
 
         self._status_def = QLabel("")
-        self._status_def.setStyleSheet(f"color:{_C_TEXT}; font-size:12px; border:none;")
+        self._status_def.setStyleSheet(
+            f"color:{_C_TEXT}; font-size:12px; background:transparent; border:none;")
         status_lay.addWidget(self._status_def)
 
         self._status_fps = QLabel("")
-        self._status_fps.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px; border:none;")
+        self._status_fps.setStyleSheet(
+            f"color:{_C_TEXT2}; font-size:11px; background:transparent; border:none;")
         status_lay.addWidget(self._status_fps)
 
         body_lay.addWidget(self._status_box)
@@ -584,7 +591,10 @@ class WelcomePage(QWidget):
         if isinstance(analysis, ParametricSweep):
             self._wizard.parametric_sweep = analysis
             self._wizard.analysis_mode = "parametric"
-            self._wizard.go_parametric_results()
+            # The manifest itself is parsed by the loader thread. Defer the
+            # first frame/cache read as well so entering the viewer cannot
+            # freeze the main window for a large sweep.
+            self._wizard.go_parametric_results(defer_initial_load=True)
             return
         analysis.last_hdf5_directory = os.path.dirname(path)
         try:
@@ -610,9 +620,11 @@ class WelcomePage(QWidget):
 
     def _update_status(self, ref: str, defs: list, fps: float) -> None:
         self._status_ref.setText(f"Reference: {os.path.basename(ref)}")
-        self._status_ref.setStyleSheet(f"color:{_C_SUCCESS}; font-size:12px; border:none;")
+        self._status_ref.setStyleSheet(
+            f"color:{_C_SUCCESS}; font-size:12px; background:transparent; border:none;")
         self._status_def.setText(f"{len(defs)} deformed frame{'s' if len(defs)!=1 else ''} loaded")
-        self._status_def.setStyleSheet(f"color:{_C_SUCCESS}; font-size:12px; border:none;")
+        self._status_def.setStyleSheet(
+            f"color:{_C_SUCCESS}; font-size:12px; background:transparent; border:none;")
         if fps > 1.0:
             time_text = (f"Effective sample rate: {fps:.2f} fps  ·  "
                          f"Δt = {1000/fps:.1f} ms per frame")

@@ -72,7 +72,10 @@ class ParametricPlot3D(QWidget):
         delta = event.position() - self._drag_position
         self._drag_position = event.position()
         if self._drag_button == Qt.MouseButton.LeftButton:
-            self._yaw += math.radians(delta.x() * 0.55)
+            # Dragging the scene right should turn it toward the right, like
+            # directly manipulating the plotted object rather than orbiting a
+            # camera in the opposite direction.
+            self._yaw -= math.radians(delta.x() * 0.55)
             self._elevation = max(math.radians(-80), min(
                 math.radians(80),
                 self._elevation + math.radians(delta.y() * 0.45)))
@@ -198,19 +201,38 @@ class ParametricPlot3D(QWidget):
             painter.drawEllipse(position, 3.6, 3.6)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#cbd3d8"), 1.7))
+        axis_color = QColor("#cbd3d8")
+        painter.setPen(QPen(axis_color, 1.7))
+        painter.setBrush(QBrush(axis_color))
         origin = project(0, 0, 0)[0]
+        axis_ends = []
         for endpoint in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-            painter.drawLine(origin, project(*endpoint)[0])
+            end = project(*endpoint)[0]
+            axis_ends.append(end)
+            painter.drawLine(origin, end)
+
+            # Arrowhead marks the positive (increasing-parameter) direction.
+            dx, dy = end.x() - origin.x(), end.y() - origin.y()
+            length = math.hypot(dx, dy)
+            if length > 1e-9:
+                ux, uy = dx / length, dy / length
+                px, py = -uy, ux
+                base = QPointF(end.x() - ux * 10, end.y() - uy * 10)
+                painter.drawPolygon(QPolygonF([
+                    end,
+                    QPointF(base.x() + px * 4.5, base.y() + py * 4.5),
+                    QPointF(base.x() - px * 4.5, base.y() - py * 4.5),
+                ]))
 
         painter.setPen(QColor("#cbd3d8"))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
         captions = ((f"X: {self._x_label}", (1, 0, 0)),
                     (f"Y: {self._y_label}", (0, 1, 0)),
                     (f"Z: {self._z_label}", (0, 0, 1)))
         metrics = painter.fontMetrics()
-        for index, (text, point) in enumerate(captions):
-            end = project(*point)[0]
+        for index, (text, _point) in enumerate(captions):
+            end = axis_ends[index]
             text = metrics.elidedText(
                 text, Qt.TextElideMode.ElideRight, max(40, width - 16))
             text_width = metrics.horizontalAdvance(text)

@@ -70,7 +70,7 @@ _CHECKMARK = (Path(__file__).resolve().parent / "assets" / "checkmark.svg").as_p
 STYLESHEET = f"""
 /* ── Base ──────────────────────────────────────────────────────────── */
 QWidget {{
-    background: {C_BG};
+    background: transparent;
     color: {C_TEXT};
     font-family: {FONT_UI};
     font-size: 12px;
@@ -80,7 +80,10 @@ QWidget {{
 }}
 
 /* Text sits on its parent surface, without an opaque tile of its own. */
-QLabel {{ background: transparent; }}
+QLabel {{
+    background: transparent;
+    background-color: transparent;
+}}
 
 QMainWindow, QDialog {{
     background: {C_BG};
@@ -227,6 +230,9 @@ QComboBox QAbstractItemView {{
 }}
 
 /* ── Sliders ────────────────────────────────────────────────────────── */
+QSlider {{
+    background: transparent;
+}}
 QSlider::groove:horizontal {{
     background: {C_RAISED};
     height: 5px;

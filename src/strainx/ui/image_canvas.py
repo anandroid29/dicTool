@@ -299,6 +299,11 @@ class ImageCanvas(QWidget):
         self._view_feedback = False
         self.probe_annotation: Optional[str] = None
         self.probe_position: Optional[Tuple[int, int]] = None
+        self.probe_corner_readout: bool = False
+        self.controls_hint: str = ""
+        # Compact comparison cards can suppress the generic x/y/intensity/zoom
+        # footer while retaining pan, zoom and cursor signals.
+        self.show_cursor_readout: bool = True
         self._dragging: bool = False
         self._drag_start: QPoint = QPoint()
 
@@ -1010,7 +1015,8 @@ class ImageCanvas(QWidget):
             painter.setPen(QColor("#9dc4ff"))
             painter.drawText(bar, Qt.AlignmentFlag.AlignCenter, hint)
 
-        if self._mouse_img and self._image_arr is not None:
+        if (self.show_cursor_readout and self._mouse_img and
+                self._image_arr is not None):
             x, y = self._mouse_img.x(), self._mouse_img.y()
             H, W = self._image_arr.shape
             if 0 <= x < W and 0 <= y < H:
@@ -1029,7 +1035,28 @@ class ImageCanvas(QWidget):
                 txt = f"  x={int(x)}  y={int(y)}  I={val:.3f}  zoom={self._zoom:.2f}×{extra}"
                 painter.setPen(QColor("#a2a8ad"))
                 painter.drawText(4, self.height() - 6, txt)
+        if self.controls_hint:
+            painter.setFont(QFont("Segoe UI", 8))
+            rect = QRectF(8, 8, max(0, self.width() - 16),
+                          max(0, self.height() - 16))
+            align = Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft
+            painter.setPen(QColor(0, 0, 0, 210))
+            painter.drawText(rect.translated(1, 1), align, self.controls_hint)
+            painter.setPen(QColor("#e6e8ea"))
+            painter.drawText(rect, align, self.controls_hint)
         if self.probe_annotation:
+            if self.probe_corner_readout:
+                # Paint inside the existing canvas; no footer or opaque tile.
+                painter.setFont(QFont("Consolas", 9))
+                rect = QRectF(8, 8, max(0, self.width() - 16),
+                              max(0, self.height() - 16))
+                align = ((Qt.AlignmentFlag.AlignTop if self.controls_hint else
+                          Qt.AlignmentFlag.AlignBottom) | Qt.AlignmentFlag.AlignRight)
+                painter.setPen(QColor(0, 0, 0, 210))
+                painter.drawText(rect.translated(1, 1), align, self.probe_annotation)
+                painter.setPen(QColor("#e6e8ea"))
+                painter.drawText(rect, align, self.probe_annotation)
+                return
             if self.probe_position is not None:
                 px, py = self.probe_position
                 point = QPointF(px + 0.5, py + 0.5) * self._zoom + QPointF(

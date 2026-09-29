@@ -900,17 +900,23 @@ class ResultsPage(QWidget):
         )
         for index, (stat, tip) in enumerate(stat_items):
             cell = QWidget()
+            cell.setObjectName("statisticsCell")
+            cell.setStyleSheet(
+                "QWidget#statisticsCell{background:transparent;border:none;}")
             row = QHBoxLayout(cell)
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(3)
             k_lbl = QLabel(stat + ":")
-            k_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:9px;")
+            k_lbl.setStyleSheet(
+                f"color:{_C_TEXT2}; font-size:9px; "
+                "background:transparent; border:none;")
             k_lbl.setToolTip(tip)
             row.addWidget(k_lbl)
             v_lbl = QLabel("—")
             v_lbl.setStyleSheet(
                 f"color:{_C_TEXT}; font-size:10px; "
-                f"font-family:'Fira Code','Cascadia Code',monospace;"
+                f"font-family:'Fira Code','Cascadia Code',monospace; "
+                "background:transparent; border:none;"
             )
             v_lbl.setToolTip(tip)
             v_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -1922,7 +1928,8 @@ class ResultsPage(QWidget):
                   abs(summary["mean"] - summary["median"]) > 0.5 * iqr)
         self._stat_labels["Mean"].setStyleSheet(
             f"color:{_C_WARN if skewed else _C_TEXT}; font-size:10px; "
-            f"font-family:'Fira Code','Cascadia Code',monospace;")
+            f"font-family:'Fira Code','Cascadia Code',monospace; "
+            "background:transparent; border:none;")
         self._stat_labels["Mean"].setToolTip(
             "Mean and median differ by more than half the interquartile "
             "range.\nOutliers are pulling the mean; prefer the median."

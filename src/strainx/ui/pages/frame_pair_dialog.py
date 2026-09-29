@@ -67,7 +67,7 @@ class FramePairDialog(QDialog):
         self.setModal(True)
         self.setStyleSheet(
             f"QDialog {{ background:{_C_SURFACE}; }} "
-            f"QLabel {{ color:{_C_TEXT}; font-size:11px; }} "
+            f"QLabel {{ background:transparent; color:{_C_TEXT}; font-size:11px; }} "
             f"QGroupBox {{ color:{_C_TEXT2}; font-size:10px; font-weight:700; "
             f"  border:1px solid {_C_BORDER}; border-radius:3px; "
             f"  margin-top:8px; padding-top:12px; }} "

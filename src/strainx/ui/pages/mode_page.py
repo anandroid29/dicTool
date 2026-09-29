@@ -79,7 +79,11 @@ class ModePage(QWidget):
     def __init__(self, wizard):
         super().__init__()
         self._wizard = wizard
-        self.setStyleSheet(f"background:{C_BG};")
+        self.setObjectName("modePage")
+        self.setStyleSheet(
+            f"QWidget#modePage{{background:{C_BG};}}"
+            "QWidget#modePage QLabel{background:transparent;}"
+        )
         root = QVBoxLayout(self)
         root.setContentsMargins(64, 42, 64, 54)
         root.setSpacing(18)

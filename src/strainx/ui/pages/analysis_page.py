@@ -65,6 +65,7 @@ class AnalysisPage(QWidget):
         self._timer.timeout.connect(self._tick_elapsed)
         self._last_thumb_idx = -1   # tracks len(results) to redraw on new result
         self._last_shown_frame = -1  # tracks frame number from progress msg
+        self._last_log_message = ""
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -111,27 +112,22 @@ class AnalysisPage(QWidget):
         # (Frame label removed as per request)
         self._frame_lbl = None
 
-        # Overall sweep progress (blue) and active case progress (green).
+        # A single overall progress indicator. Showing overall and active-case
+        # bars together was ambiguous during ordinary analysis, where both
+        # represented the same work.
         self._process_pbar = self._make_progress_bar(_C_ACCENT)
-        self._case_pbar = self._make_progress_bar(_C_SUCCESS)
         body_lay.setSpacing(18)
-        progress_stack = QWidget()
-        progress_lay = QVBoxLayout(progress_stack)
-        progress_lay.setContentsMargins(0, 0, 0, 0)
-        progress_lay.setSpacing(0)
-        progress_lay.addWidget(self._process_pbar)
-        progress_lay.addWidget(self._case_pbar)
-        body_lay.addWidget(progress_stack)
+        body_lay.addWidget(self._process_pbar)
 
-        self._log_toggle = QPushButton("Show details")
+        self._log_toggle = QPushButton("Show logs")
         self._log_toggle.setCheckable(True)
-        self._log_toggle.setFixedHeight(26)
+        self._log_toggle.setFixedSize(110, 30)
         self._log_toggle.toggled.connect(self._toggle_log)
         body_lay.addWidget(self._log_toggle, 0, Qt.AlignmentFlag.AlignRight)
         self._log = QPlainTextEdit()
         self._log.setReadOnly(True)
         self._log.setMaximumBlockCount(200)
-        self._log.setFixedHeight(110)
+        self._log.setFixedHeight(150)
         self._log.setVisible(False)
         self._log.setStyleSheet(
             f"QPlainTextEdit {{ background:{_C_CARD}; color:{_C_TEXT2}; "
@@ -184,8 +180,9 @@ class AnalysisPage(QWidget):
         """Blank the previous run's log, thumbnail and progress before showing."""
         try:
             self._process_pbar.setValue(0)
-            self._case_pbar.setValue(0)
             self._log.clear()
+            self._last_log_message = ""
+            self._log_toggle.setChecked(False)
             self._status_lbl.setText("")
             self._last_thumb_idx = -1
             self._last_shown_frame = -1
@@ -206,7 +203,7 @@ class AnalysisPage(QWidget):
         if self._thread is not None and self._thread.is_alive():
             return
         self._process_pbar.setValue(0)
-        self._case_pbar.setValue(0)
+        self._last_log_message = ""
         self._status_lbl.setText("Starting…")
         self._cancel_btn.setEnabled(True)
         self._last_thumb_idx = -1
@@ -384,12 +381,8 @@ class AnalysisPage(QWidget):
                      msg: str) -> None:
         self._process_pbar.setValue(
             int(max(0.0, min(1.0, process_frac)) * 1000))
-        self._case_pbar.setValue(
-            int(max(0.0, min(1.0, case_frac)) * 1000))
         self._status_lbl.setText(self._friendly_status(msg))
-        existing = self._log.toPlainText()
-        if msg and (not existing or existing.splitlines()[-1] != msg):
-            self._log.appendPlainText(msg)
+        self._append_log(msg)
 
         import re
         m = re.search(r"\[(\d+)/(\d+)\]", msg)
@@ -437,7 +430,14 @@ class AnalysisPage(QWidget):
 
     def _toggle_log(self, visible: bool) -> None:
         self._log.setVisible(visible)
-        self._log_toggle.setText("Hide details" if visible else "Show details")
+        self._log_toggle.setText("Hide logs" if visible else "Show logs")
+
+    def _append_log(self, message: str) -> None:
+        """Append a distinct progress message with its wall-clock timestamp."""
+        if not message or message == self._last_log_message:
+            return
+        self._last_log_message = message
+        self._log.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {message}")
 
     @staticmethod
     def _friendly_status(message: str) -> str:
@@ -577,7 +577,6 @@ class AnalysisPage(QWidget):
     def _on_finished(self) -> None:
         self._timer.stop()
         self._process_pbar.setValue(1000)
-        self._case_pbar.setValue(1000)
         self._cancel_btn.setEnabled(False)
         if getattr(self._wizard, "analysis_mode", None) == "parametric":
             sweep = self._wizard.parametric_sweep
@@ -657,14 +656,15 @@ class AnalysisPage(QWidget):
 def _stat_label(title: str, value: str) -> QWidget:
     w = QWidget()
     w.setObjectName("analysisStatCard")
+    w.setFixedSize(150, 74)
     w.setStyleSheet(
         f"QWidget#analysisStatCard{{background:{_C_CARD};"
         f"border:1px solid {_C_BORDER};border-radius:3px;"
-        "padding:8px 20px;}"
+        "}"
     )
     lay = QVBoxLayout(w)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(4)
+    lay.setContentsMargins(14, 8, 14, 8)
+    lay.setSpacing(2)
 
     t = QLabel(title.upper())
     t.setObjectName("title")
@@ -678,7 +678,7 @@ def _stat_label(title: str, value: str) -> QWidget:
     v = QLabel(value)
     v.setObjectName("value")
     v.setStyleSheet(
-        f"color:{_C_TEXT}; font-size:18px; font-weight:700; "
+        f"color:{_C_TEXT}; font-size:20px; font-weight:700; "
         f"font-family:'Fira Code','JetBrains Mono',monospace; "
         f"background:transparent; border:none;"
     )

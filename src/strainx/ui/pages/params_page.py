@@ -54,7 +54,7 @@ def _section_label(text: str) -> QLabel:
 # Panel and control widths. The label column previously got 140 px against a
 # 340 px fixed panel (292 px usable after margins), which left names like
 # "Correlation cutoff" elided and every spin box pinned at its 80 px minimum.
-_PANEL_W  = 620
+_PANEL_W  = 540
 _LABEL_W  = 145
 _FIELD_W  = 104
 _UNIT_W   = 50
@@ -62,7 +62,7 @@ _UNIT_W   = 50
 
 def _param_row(label: str, tooltip: str, widget: QWidget, unit: str = "") -> QHBoxLayout:
     row = QHBoxLayout()
-    row.setSpacing(10)
+    row.setSpacing(8)
     lbl = QLabel(label)
     lbl.setStyleSheet(f"color:{_C_TEXT}; font-size:12px;")
     lbl.setToolTip(tooltip)
@@ -88,6 +88,9 @@ class _RangeEditor(QWidget):
     def __init__(self, minimum: int, maximum: int,
                  start: int, stop: int, step: int = 1, parent=None):
         super().__init__(parent)
+        self.setObjectName("rangeEditor")
+        self.setStyleSheet(
+            "QWidget#rangeEditor{background:transparent;border:none;}")
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setHorizontalSpacing(7)
@@ -136,15 +139,26 @@ class _ModeParameterField(QStackedWidget):
 
     def __init__(self, single: QWidget, range_editor: _RangeEditor, parent=None):
         super().__init__(parent)
+        self.setObjectName("modeParameterField")
+        self.setStyleSheet(
+            "QStackedWidget#modeParameterField,"
+            "QWidget#modeParameterSingleHost{background:transparent;border:none;}")
         single_host = QWidget()
+        single_host.setObjectName("modeParameterSingleHost")
         layout = QHBoxLayout(single_host)
-        layout.setContentsMargins(0, 9, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(single)
         layout.addStretch()
         self.addWidget(single_host)
         self.addWidget(range_editor)
-        self.setFixedWidth(270)
-        self.setFixedHeight(50)
+        self.currentChanged.connect(self._sync_size)
+        self._sync_size(0)
+
+    def _sync_size(self, index: int) -> None:
+        if index == 0:
+            self.setFixedSize(_FIELD_W, 30)
+        else:
+            self.setFixedSize(270, 48)
 
 
 class ParamsPage(QWidget):
@@ -203,8 +217,8 @@ class ParamsPage(QWidget):
             f"QWidget#paramsSidePanel {{ background:{_C_SURFACE}; "
             f"border-left:1px solid {_C_BORDER}; }}")
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(22, 24, 22, 24)
-        right_lay.setSpacing(16)
+        right_lay.setContentsMargins(20, 18, 20, 18)
+        right_lay.setSpacing(12)
 
         # -- Subset --
         right_lay.addWidget(_section_label("Subset"))
@@ -349,9 +363,9 @@ class ParamsPage(QWidget):
             "background: #282b2e; color: #94a3b8; border: 1px solid #3c4247; "
             "padding: 6px; border-radius:3px;"
         )
-        reset_btn.setFixedHeight(32)
+        reset_btn.setFixedSize(_LABEL_W + 8 + _FIELD_W, 30)
         reset_btn.clicked.connect(self._reset_defaults)
-        right_lay.addWidget(reset_btn)
+        right_lay.addWidget(reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
         # ---------------------------------------
 
         self._sp_maxiter = spin(5, 200, params.max_iter, 5)

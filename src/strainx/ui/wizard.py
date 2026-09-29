@@ -228,7 +228,9 @@ class Wizard(QMainWindow):
     def go_results(self) -> None:
         self._go(6, self._results)
 
-    def go_parametric_results(self) -> None:
+    def go_parametric_results(self, *, defer_initial_load: bool = False) -> None:
+        if defer_initial_load:
+            self._parametric_results.defer_next_sweep_load()
         self._go(7, self._parametric_results)
 
     def closeEvent(self, event) -> None:

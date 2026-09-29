@@ -195,7 +195,7 @@ class VideoImporterDialog(QDialog):
             "  border:1px solid #212426; border-radius:3px; "
             "  margin-top:8px; padding-top:12px; } "
             "QGroupBox::title { subcontrol-origin:margin; left:8px; } "
-            "QLabel { color:#e6e8ea; } "
+            "QLabel { background:transparent; color:#e6e8ea; } "
             "QLineEdit { background:#212426; color:#e6e8ea; border:1px solid #3c4247; "
             "  border-radius:3px; padding:4px 8px; font-size:11px; } "
             "QCheckBox { color:#a2a8ad; font-size:11px; } "
