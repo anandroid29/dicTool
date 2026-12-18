@@ -14,14 +14,15 @@ from strainx.core.rg_dic import DICParams
 class DynamicROICoordinateTests(unittest.TestCase):
     def test_temporal_hysteresis_is_explicit_and_off_by_default(self):
         analysis = object.__new__(DICAnalysis)
-        analysis.params = DICParams()
+        analysis.params = DICParams(dynamic_roi="Contrast")
         analysis._roi_mask = np.ones((3, 4), dtype=bool)
         analysis.dynamic_include_mask = None
         analysis.dynamic_exclude_mask = None
 
-        self.assertEqual(analysis.make_dynamic_roi().hysteresis, 0.0)
+        from strainx.core.roi_layers import resolved_layers
+        self.assertFalse(resolved_layers(analysis, (3, 4))[0]["config"]["hysteresis"])
         analysis.params.dynamic_roi_hysteresis = True
-        self.assertAlmostEqual(analysis.make_dynamic_roi().hysteresis, 0.03)
+        self.assertTrue(resolved_layers(analysis, (3, 4))[0]["config"]["hysteresis"])
 
     def test_exact_frame_override_precedence_and_threshold(self):
         analysis = object.__new__(DICAnalysis)

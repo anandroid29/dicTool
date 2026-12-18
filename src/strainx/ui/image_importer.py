@@ -143,7 +143,7 @@ class ImageSequenceImporterDialog(QDialog):
         preview_controls = QHBoxLayout()
         self._play_btn = QPushButton("Play")
         self._play_btn.setCheckable(True)
-        self._play_btn.setFixedWidth(72)
+        self._play_btn.setMinimumWidth(72)
         self._play_btn.toggled.connect(self._toggle_playback)
         preview_controls.addWidget(self._play_btn)
 
@@ -419,6 +419,8 @@ class ImageSequenceImporterDialog(QDialog):
 
     def _toggle_playback(self, playing: bool) -> None:
         if playing and len(self._selected_indices) >= 2:
+            if self._preview_slider.value() >= self._preview_slider.maximum():
+                self._preview_slider.setValue(self._preview_slider.minimum())
             self._play_btn.setText("Pause")
             self._play_timer.start(self._playback_interval_ms())
         else:

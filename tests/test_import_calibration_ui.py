@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -16,13 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QDialogButtonBox, QLabel, QProgressBar,
 )
 
 from strainx.core.units import Calibration
-from strainx.core.analysis import DICAnalysis
+from strainx.core.analysis import DICAnalysis, DynamicROI
 from strainx.core.rg_dic import DICParams
 from strainx.ui.pages.params_page import ParamsPage
 from strainx.ui.pages.roi_page import ROIPage
@@ -292,8 +294,8 @@ class ImportCalibrationUITests(unittest.TestCase):
             def go_params(self): pass
 
         page = DynamicROIPage(Wizard(analysis))
-        self.assertIsInstance(page._fill_chk, QCheckBox)
-        self.assertTrue(page._fill_chk.isChecked())
+        self.assertIsInstance(page._options["fill"], QCheckBox)
+        self.assertFalse(page._options["fill"].isChecked())
         self.assertTrue(page._btn_inc.isChecked())
         self.assertFalse(page._btn_exc.isChecked())
         self.assertTrue(page._tool_buttons[ROITool.RECTANGLE].isChecked())
@@ -324,6 +326,42 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertEqual(page._canvas._tool, ROITool.POLYGON)
         self.assertIn(ROITool.ERASE, page._frame_tool_buttons)
         page.close()
+
+    def test_dynamic_roi_scrub_reuses_calibration_and_applies_pending_edits(self):
+        analysis = DICAnalysis()
+        analysis.params = DICParams(dynamic_roi="Contrast")
+        ref = np.random.default_rng(8).random((48, 64)).astype(np.float32)
+        frames = [ref, ref[::-1].copy(), ref[:, ::-1].copy()]
+        analysis._ref_image = ref
+        analysis.def_paths = ["a", "b"]
+        analysis.strain_start_frame = 1
+        analysis.frame_image = frames.__getitem__
+        analysis.set_roi_mask(np.ones_like(ref, dtype=bool))
+        page = DynamicROIPage(SimpleNamespace(analysis=analysis, go_roi=lambda: None))
+        self.addCleanup(page.close)
+        with patch.object(DynamicROI, "calibrate", autospec=True,
+                          side_effect=DynamicROI.calibrate) as calibrate:
+            page.on_enter()
+            first = page._engine
+            page._frame_slider.setValue(2)
+            self.assertIs(page._engine, first)
+            page._automatic.setChecked(False)
+            page._level.setValue(73)
+            page._frame_slider.setValue(0)
+            cfg = analysis.fixed_layers[0]["config"]
+            self.assertEqual(cfg["threshold"], 73)
+            self.assertFalse(cfg["auto"])
+            self.assertEqual(calibrate.call_count, 1)
+            np.testing.assert_array_equal(calibrate.call_args.args[1], frames[1])
+
+            page._method.setCurrentText("Edge Detection")
+            page._refresh()
+            self.assertEqual(calibrate.call_count, 2)
+            page.on_leave()
+            analysis.strain_start_frame = 2
+            page.on_enter()
+            self.assertEqual(calibrate.call_count, 3)
+            np.testing.assert_array_equal(calibrate.call_args.args[1], frames[2])
 
     def test_dynamic_roi_frame_toolbar_owns_exact_frame_edits(self):
         shape = (16, 20)
@@ -361,18 +399,14 @@ class ImportCalibrationUITests(unittest.TestCase):
         include = np.zeros(shape, dtype=bool)
         include[5:8, 7:10] = True
         page._on_canvas_roi(include)
-        page._frame_thr_slider.setValue(67)
-        page._frame_thr_chk.click()
         page._commit_to_analysis()
 
         self.assertNotIn(0, analysis.dynamic_frame_overrides)
         entry = analysis.dynamic_frame_overrides[1]
         self.assertTrue(np.array_equal(entry["include"], include))
-        self.assertAlmostEqual(entry["threshold"], 0.67)
         page._set_future_btn.click()
         future = analysis.dynamic_future_overrides[2]
         self.assertTrue(np.array_equal(future["include"], include))
-        self.assertAlmostEqual(future["threshold"], 0.67)
 
         # Clearing at frame 2 preserves the default on frame 2 and terminates
         # it only from frame 3 onward.
@@ -384,12 +418,26 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertTrue(np.array_equal(
             page._effective_local_override(2)["include"], include))
         self.assertNotIn("include", page._effective_local_override(3))
-        self.assertAlmostEqual(
-            page._effective_local_override(2)["threshold"], 0.67)
-        self.assertNotIn("threshold", page._effective_local_override(3))
         self.assertEqual(
             page.layout().itemAt(page.layout().count() - 1).widget(),
             page._frame_slider.parentWidget())
+        page._frame_slider.setValue(4)
+        page._play_btn.click()
+        self.assertEqual(page._preview_frame, 0)
+        self.assertTrue(page._play_timer.isActive())
+        self.assertEqual(page._play_btn.accessibleName(), "Pause")
+        self.assertFalse(page._play_btn.icon().isNull())
+        page._play_next_frame()
+        page._play_btn.click()
+        self.assertFalse(page._play_timer.isActive())
+        self.assertEqual(page._preview_frame, 1)
+        page._play_btn.click()
+        self.assertEqual(page._preview_frame, 1)
+        page._frame_slider.setValue(3)
+        page._play_next_frame()
+        self.assertEqual(page._preview_frame, 4)
+        self.assertFalse(page._play_timer.isActive())
+        self.assertEqual(page._play_btn.accessibleName(), "Play")
         page.close()
 
     def test_roi_page_requires_and_preserves_spatial_strain_origin(self):
@@ -413,8 +461,14 @@ class ImportCalibrationUITests(unittest.TestCase):
 
         page = ROIPage(Wizard(analysis))
         page.on_enter()
-        self.assertIsNone(page._canvas._image_u8)
-        self.assertIsNone(page._canvas._image_qimg)
+        self.assertEqual(page._cb_dynamic.currentText(), "Disabled")
+        with patch.object(analysis, "save_settings"):
+            page._cb_dynamic.setCurrentText("Enabled")
+            self.assertEqual(analysis.params.dynamic_roi, "Layers")
+            self.assertIn("Dynamic ROI", page._next_btn.text())
+            page._cb_dynamic.setCurrentText("Disabled")
+            self.assertEqual(analysis.params.dynamic_roi, "None")
+            self.assertIn("Parameters", page._next_btn.text())
         self.assertFalse(page._next_btn.isEnabled())
         self.assertTrue(page._tool_btns[ROITool.RECTANGLE].isChecked())
         self.assertEqual(page._canvas._tool, ROITool.RECTANGLE)
@@ -432,10 +486,16 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertGreaterEqual(page._finish_line_btn.minimumWidth(), 120)
         self.assertTrue(np.array_equal(
             page._canvas._context_mask, analysis.roi_mask))
-        self.assertIsNotNone(page._canvas._context_px)
-        self.assertIs(page._canvas._context_px, page._canvas._roi_px)
-        self.assertIsNone(page._canvas._context_rgba)
-        self.assertIsNone(page._canvas._roi_rgba)
+        # The base image and combined ROI overlay are the only retained pixmaps.
+        buffers = vars(page._canvas)
+        self.assertEqual({k for k, v in buffers.items() if isinstance(v, QPixmap)},
+                         {"_image_px", "_roi_px"})
+        self.assertFalse(any(isinstance(v, QImage) for v in buffers.values()))
+        self.assertFalse(any(isinstance(v, np.ndarray) and v.dtype == np.uint8
+                             for v in buffers.values()))
+        overlay = page._canvas._roi_px.toImage()
+        self.assertGreater(overlay.pixelColor(5, 5).alpha(), 0)
+        self.assertEqual(overlay.pixelColor(0, 0).alpha(), 0)
         self.assertTrue(np.array_equal(
             page._canvas._constraint_mask, analysis.roi_mask))
 

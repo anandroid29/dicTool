@@ -254,6 +254,7 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
         raise ValueError("A reference and at least one deformed frame are required.")
     if analysis.roi_mask is None:
         raise ValueError("Draw an ROI before starting a parameter sweep.")
+    fixed_roi = analysis.reference_analysis_mask()
     p = analysis.params
     with h5py.File(target, "w") as handle:
         handle.attrs.update({
@@ -265,11 +266,6 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
                 if analysis.calibration.calibrated else 0.0),
             "display_unit": str(analysis.calibration.display_unit),
             "dynamic_roi": str(getattr(p, "dynamic_roi", "None")),
-            "dynamic_roi_threshold": (
-                np.nan if getattr(p, "dynamic_roi_threshold", None) is None
-                else float(p.dynamic_roi_threshold)),
-            "dynamic_roi_min_area_frac": float(getattr(
-                p, "dynamic_roi_min_area_frac", 0.02)),
             "max_iter": int(p.max_iter),
             "conv_tol": float(p.conv_tol),
             "corr_cutoff": float(p.corr_cutoff),
@@ -281,6 +277,10 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
             "hole_recovery_passes": int(getattr(
                 p, "hole_recovery_passes", 3)),
         })
+        if getattr(analysis, "approved_masks", None) is not None:
+            analysis.approved_masks.save(handle)
+        handle.create_dataset("fixed_dynamic_roi", data=fixed_roi,
+                              compression="gzip", compression_opts=4)
         handle.create_dataset("roi_mask", data=np.asarray(
             analysis.roi_mask, dtype=bool), compression="gzip",
             compression_opts=4)
@@ -541,29 +541,20 @@ class ParametricSweep:
             indices = group["valid_indices"][:].astype(np.uint32, copy=False)
             image_path = str(group.attrs.get("image_path", ""))
             if field in ("u", "v", "corr"):
-                values = self._compact(group, field, shape, indices)
-                return values, image_path
-            u = self._compact(group, "u", shape, indices)
-            v = self._compact(group, "v", shape, indices)
-            fps = float(handle.attrs.get("fps", 1.0))
-            strain_start = int(handle.attrs.get("strain_start_frame", 0))
-
-        if field == "magnitude":
-            return CompactField(
-                shape, indices,
-                np.hypot(u.values, v.values).astype(np.float32, copy=False)), image_path
-        if field == "valid":
-            return CompactField(
-                shape, indices, np.ones(indices.size, np.float32)), image_path
-        if field in self.VELOCITY_FIELDS:
-            # Velocity is a scalar transform of compact displacement. Keeping
-            # it virtual avoids duplicating u/v for every correlation case and
-            # remains far cheaper than reading another HDF5 dataset.
-            source = {"Vx": u.values, "Vy": v.values}.get(
-                field, np.hypot(u.values, v.values))
-            return CompactField(
-                shape, indices,
-                (source * np.float32(fps)).astype(np.float32, copy=False)), image_path
+                return self._compact(group, field, shape, indices), image_path
+            if field == "valid":
+                return CompactField(shape, indices, np.ones(indices.size, np.float32)), image_path
+            if field in ("Vx", "Vy"):
+                component = "u" if field == "Vx" else "v"
+                displacement = self._compact(group, component, shape, indices)
+                return displacement.scaled(float(handle.attrs.get("fps", 1.0))), image_path
+            if field in ("magnitude", "Veff"):
+                u = self._compact(group, "u", shape, indices)
+                v = self._compact(group, "v", shape, indices)
+                magnitude = CompactField(shape, indices, np.hypot(u.values, v.values))
+                if field == "Veff":
+                    magnitude = magnitude.scaled(float(handle.attrs.get("fps", 1.0)))
+                return magnitude, image_path
         if field not in self.DERIVED_FIELDS:
             raise KeyError(field)
         if case_index not in self._derived_cases:

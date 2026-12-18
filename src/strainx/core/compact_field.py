@@ -12,6 +12,21 @@ from typing import Optional
 import numpy as np
 
 
+def _flat_pixel_index(shape, key):
+    """Translate a scalar (row, column) key. NumPy handles all other indexing."""
+    if not (isinstance(key, tuple) and len(key) == 2 and
+            all(isinstance(v, (int, np.integer)) for v in key)):
+        return None
+    y, x = map(int, key)
+    if y < 0:
+        y += shape[0]
+    if x < 0:
+        x += shape[1]
+    if not (0 <= y < shape[0] and 0 <= x < shape[1]):
+        raise IndexError(key)
+    return np.uint32(y * shape[1] + x)
+
+
 class CompactField:
     """A sparse numeric image whose missing pixels read as NaN."""
 
@@ -44,13 +59,13 @@ class CompactField:
             if valid is not None:
                 keep &= np.asarray(valid, dtype=bool).reshape(-1)
             indices = np.flatnonzero(keep).astype(np.uint32, copy=False)
-        else:
-            indices = np.asarray(indices, dtype=np.uint32)
-            selected = flat[indices]
-            finite = np.isfinite(selected)
-            if not finite.all():
-                indices = indices[finite]
-        return cls(dense.shape, indices, flat[indices])
+            return cls(dense.shape, indices, flat[indices])
+        indices = np.asarray(indices, dtype=np.uint32)
+        selected = flat[indices]
+        finite = np.isfinite(selected)
+        if not finite.all():
+            indices, selected = indices[finite], selected[finite]
+        return cls(dense.shape, indices, selected)
 
     @classmethod
     def empty(cls, shape) -> "CompactField":
@@ -86,20 +101,11 @@ class CompactField:
         return out
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
-        out = self.to_dense(dtype)
-        return out.copy() if copy else out
+        return self.to_dense(dtype)
 
     def __getitem__(self, key):
-        if (isinstance(key, tuple) and len(key) == 2 and
-                all(isinstance(v, (int, np.integer)) for v in key)):
-            y, x = int(key[0]), int(key[1])
-            if y < 0:
-                y += self.shape[0]
-            if x < 0:
-                x += self.shape[1]
-            if not (0 <= y < self.shape[0] and 0 <= x < self.shape[1]):
-                raise IndexError(key)
-            flat = np.uint32(y * self.shape[1] + x)
+        flat = _flat_pixel_index(self.shape, key)
+        if flat is not None:
             pos = int(np.searchsorted(self.indices, flat))
             if pos < self.indices.size and self.indices[pos] == flat:
                 return self.values[pos]
@@ -159,21 +165,11 @@ class CompactMask:
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         out = np.zeros(self.shape, dtype=bool)
         out.reshape(-1)[self.indices] = True
-        if dtype is not None:
-            out = out.astype(dtype, copy=False)
-        return out.copy() if copy else out
+        return out if dtype is None else out.astype(dtype, copy=False)
 
     def __getitem__(self, key):
-        if (isinstance(key, tuple) and len(key) == 2 and
-                all(isinstance(v, (int, np.integer)) for v in key)):
-            y, x = int(key[0]), int(key[1])
-            if y < 0:
-                y += self.shape[0]
-            if x < 0:
-                x += self.shape[1]
-            if not (0 <= y < self.shape[0] and 0 <= x < self.shape[1]):
-                raise IndexError(key)
-            flat = np.uint32(y * self.shape[1] + x)
+        flat = _flat_pixel_index(self.shape, key)
+        if flat is not None:
             pos = int(np.searchsorted(self.indices, flat))
             return bool(pos < self.indices.size and self.indices[pos] == flat)
         return np.asarray(self)[key]
@@ -188,7 +184,7 @@ class CompactMask:
         return int(self.indices.size)
 
     def astype(self, dtype, copy=True):
-        return np.asarray(self, dtype=dtype).copy() if copy else np.asarray(self, dtype=dtype)
+        return np.asarray(self, dtype=dtype)
 
 
 def finite_values(values) -> np.ndarray:

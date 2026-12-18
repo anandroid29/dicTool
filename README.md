@@ -1,67 +1,45 @@
 # strainX
 
-strainX is a desktop application for two-dimensional, full-field Digital Image
-Correlation (DIC). It tracks a speckled surface through an image sequence and
-reports displacement, velocity, strain, and strain-rate fields through a PyQt6
-workflow. CPU analysis is always available; an optional native C++/CUDA backend
-accelerates correlation and supported post-processing on NVIDIA GPUs.
+strainX is an application for 2D Digital Image Correlation (DIC). It tracks a surface (preferably speckled) through an image sequence and reports displacement, velocity, strain, and strain-rate fields. 
+For those having a Nvidia Graphics card, we have added support for GPU acceleration using native C++/CUDA
+integration for the backend. (GPU version needs compilation, scripts provided)
 
-The application is intended for planar, in-plane measurements. It does not
+This application is intended for planar, in-plane measurements. It does not
 perform stereo DIC or reconstruct out-of-plane motion.
 
-## Current result semantics
+## Result semantics
 
 strainX uses an updated-Lagrangian sequence: every image is correlated against the
 immediately previous image. This distinction is important when interpreting the
 results.
 
-| Result family | Meaning |
-|---|---|
-| Displacement `u`, `v`, magnitude | Motion from the immediately previous frame to the current frame; it is not accumulated |
-| Velocity `Vx`, `Vy`, effective velocity | Immediate displacement divided by the frame interval |
-| Strain `Exx`, `Eyy`, `Exy` | First-arrival history of material-path strain from the selected origin; each spatial cell retains its first value, rather than the strain of material currently occupying it |
-| Equivalent strain | Non-negative path integral of equivalent strain rate; it never decreases along a valid material path |
-| Strain rate | Small-increment approximation from the symmetric gradient of pair displacement divided by the frame interval |
+| Result family                           | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+|-----------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Displacement `u`, `v`, magnitude        | Motion from the immediately previous frame to the current frame; it is not accumulated                                                                                                                                                                                                                                                                                                                                                                 |
+| Velocity `Vx`, `Vy`, effective velocity | Displacement of the frame pair, divided by the frame time interval                                                                                                                                                                                                                                                                                                                                                                                     |
+| Strain `Exx`, `Eyy`, `Exy`              | First arrival history of material-path strain from the initially selected strain tracking line. Each pixel retains its first value obtained during the analysis, rather than the strain of material currently occupying it. In simple words, the software tracks a specific set of particles from an "initially selected strain tracking line", and shows the strain value when those initial particles reach that particular pixel/point in the body. |
+| Equivalent strain                       | Path integral of equivalent strain rate (Von-Mises); never decreases along a material path.                                                                                                                                                                                                                                                                                                                                                            |
+| Strain rate                             | Spatial gradient of velocity                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-`Exy` is tensor shear strain, not engineering shear (`Gxy = 2 Exy`). The
-equivalent strain and strain-rate fields use the same von Mises-style magnitude,
-with the out-of-plane term inferred from plastic incompressibility.
+`Exy` is tensor shear strain, not engineering shear (`Gxy = 2 Exy`). The out of plane term is inferred from plastic incompressibility. It is a necessary modelling
+assumption, as in plane DIC alone cannot establish out of plane strain components.
 
 The strain-rate and equivalent-strain estimates assume small deformation and
-rotation **per image interval**. Pair displacement divided by time is an average
-velocity on the source grid, so these are not exact instantaneous spatial rates
-for finite steps. For example, a pure 10-degree rotation in one interval produces
-about 0.03038 spurious equivalent strain in this approximation, although the
-composed Green–Lagrange tensor correctly remains zero. Use temporal convergence
-checks when interpreting these fields. Plastic incompressibility is a modelling
-assumption; in-plane DIC alone cannot establish out-of-plane strain or separate
-plastic strain from elastic strain.
+rotation **per image interval**. These are not exact, but approximate instantaneous spatial rates
+for finite steps. Due to this approximation, the camera's capture rate should be maximized. For example, a pure 10° rotation in one interval produces
+about $0.03038$ spurious/false equivalent strain, but split in two 5° approximations, it would create only $0.00761 + 0.00761 = 0.01522$ false strain, although the ground truth should correctly remain zero. 
+Hence, it is recommended to use temporal convergence checks when interpreting these fields.
 
 ## Features
 
-- Import an ordered image folder, extract frames from a video, or reopen an HDF5
-  analysis session.
-- Draw or load a static ROI using rectangle, circle, polygon, eraser, and full-ROI
-  tools, choose the zero-strain frame, draw the continuously seeding strain-origin
-  region, then place the correlation propagation seed.
-- Optionally refine the static ROI on every frame with Contrast, Edge Detection,
-  or Hybrid dynamic ROI masking.
-- Run reliability-guided IC-GN DIC on the CPU or use the optional native CUDA
-  solver.
-- Choose first-order affine or second-order quadratic shape functions. The GPU
-  solver currently uses first order; select CPU for a true second-order run.
-- Recover points after temporary dynamic-ROI or tracking dropout instead of
-  making every loss permanent.
-- Display calibrated displacement and velocity in `m`, `mm`, `µm`, or `nm`.
-- Inspect fields with an FEA-style `turbo` colourmap by default, plus alternative
-  sequential and diverging maps.
-- Use per-frame, sequence-global, symmetric, or manually entered colour limits.
-- Place trajectory markers, display streaklines, and graph position, velocity,
-  strain, or strain rate against time for any selected markers. Markers can wait
-  for a later valid frame when they are absent at the start of the sequence.
-- Average selected frame pairs for displacement, velocity, and strain rate.
-- Export the current frame to CSV, save/load HDF5 result sessions, or render a
-  configurable multi-panel video or PNG image sequence.
+- Import a video / Import an ordered image folder / Reopen a previous analysis session (HDF5).
+- load a ROI (region of Interest) mask, or Draw ROI using onscreen tools, followed by dynamic (frame wise) - Contrast based Filtering/Edge Detection or Hybrid ROI masking.
+- ICGN reliability mode, if successful correlation is priority.
+- Optional mode where second order terms considered in elasticity equations, for high strains.
+- Unit calibration for distance and time.
+- streakline tracking
+- Temporal averaging.
+- Export the analysis results to Video / Image sequence / CSV / HDF5 for better presentation or further processing.
 
 ## Requirements and installation
 
@@ -93,13 +71,9 @@ python -m pip install -r requirements.txt
 python src/strainx/__main__.py
 ```
 
-The required packages are NumPy, SciPy, OpenCV, Matplotlib, PyQt6, Pillow,
-scikit-image, and h5py. MATLAB is not required.
+### GPU supported build
 
-### Optional GPU acceleration
-
-GPU analysis uses a native C++/CUDA shared library; CuPy is not required. To
-build it, install:
+GPU analysis uses a native C++/CUDA shared library, for which the following build tools are required
 
 - an NVIDIA CUDA-capable GPU and compatible display driver;
 - the NVIDIA CUDA Toolkit, including `nvcc`;
@@ -113,21 +87,6 @@ From the repository root, run:
 python scripts/build_cuda.py
 ```
 
-The default `--arch native` targets the GPU in the build machine. An explicit
-architecture can be supplied when needed—for example, the RTX 50-series build
-used during development is:
-
-```bash
-python scripts/build_cuda.py --arch 120
-```
-
-Multiple architectures for a distributable build can be separated with
-semicolons; quote the value in shells that interpret semicolons:
-
-```bash
-python scripts/build_cuda.py --arch "86;89;120"
-```
-
 Run all commands from the `strainX` repository root. CMake configuration, object
 files, import libraries, and the final shared library are written under the
 ignored root-level directory `build/native_cuda/`, never under `src/strainx`.
@@ -139,22 +98,15 @@ build/native_cuda/bin/libstrainx_cuda.so         Linux single-config build
 ```
 
 Use `python scripts/build_cuda.py --clean` to remove only that native build tree
-before rebuilding. After a successful build, restart strainX and select **Use
-native C++/CUDA acceleration** on the Parameters page. Advanced deployments may
-point `STRAINX_CUDA_LIBRARY` at an explicitly packaged shared library.
+before rebuilding. After a successful build, restart strainX. It should auto detect the
+.dll or .so, select **Use native C++/CUDA acceleration** on the Parameters page. 
 
-The GPU is an acceleration backend, not a different measurement convention.
-Native CUDA owns NCC seeding, affine IC-GN, reliability-guided wave propagation,
-temporal warm starts, recovery, and the optional plane-fit calculation. Both
-backends then feed the same validity, dynamic-ROI, displacement, velocity, and
-strain-transport semantics. Very small floating-point differences are normal.
-The native solver currently supports first-order affine shape functions only;
+Native CUDA owns NCC seeding, affine IC-GN, wave propagation in IC-GN,
+temporal warm starts, recovery, and the plane= fit calculation. Very small floating-point differences are normal and may exist, but large amount of differences in numerical values should not exist.
+The GPU backend currently supports only first order affine shape functions only;
 use CPU mode for second-order DIC.
 
 ## Application workflow
-
-The wizard contains six labelled stages. The Dynamic ROI stage is automatically
-skipped when its mode is **None**.
 
 ### 1. Import
 
@@ -189,27 +141,98 @@ measurable DIC subset layer. Both masks are required by the GUI.
 
 Subset centres outside the analysis ROI are never admitted by Dynamic ROI.
 
-Choose the Dynamic ROI mode here:
-
-- **None:** use the static ROI on every frame and skip the next stage.
-- **Contrast:** retain locally textured regions using local intensity variation.
-- **Edge Detection:** retain regions using Sobel gradient magnitude.
-- **Hybrid:** combine normalized contrast and edge scores.
+Choose **Disabled** to use the static ROI on every frame, or **Enabled** to
+configure masks before analysis.
 
 ### 3. Dynamic ROI (optional)
 
-Dynamic ROI is a per-frame texture filter inside the analysis ROI. Its scoring
-normalization and automatic Otsu threshold are calibrated on the selected
-zero-strain frame. For every adjacent pair, its current-frame mask is sampled at
-the source subset centre plus that pair's displacement. No frame-0 survival or
-accumulated displacement is involved, and the threshold does not drift to fit
-each image independently.
+Choose **Review sequence** to prepare a full-resolution mask for each frame before
+running DIC. The review shows material in image coordinates. Blue marks pixels outside the
+static ROI. These may still be valid destinations for moving subsets. The static ROI limits
+source centres and source pixels. Select a row in **Layers** to see its controls.
+Higher rows win where masks overlap.
+
+1. **Combined** starts with every pixel in the static ROI selected. This base
+   stays hidden and read-only. No dynamic mask is created until you choose
+   **+ Mask** or **Remove area**. Yellow search outlines remain visible over blue.
+   Draw the search area or click **Full ROI** to
+   copy the Step 2 ROI into the selected drawing. The original stays hidden and read-only.
+   In **Selected mask**, excluded pixels appear red. **Manual** uses the drawing directly. **Contrast**,
+   **Edge Detection** and **Hybrid** detect texture. **Colour** uses a sample.
+2. Use **+ Mask** to add another mask. Each mask has its own method, threshold,
+   cleanup and tracking
+   settings. **Selected mask** isolates the detection. **Combined** shows the
+   bottom-to-top composition. Include adds, Exclude subtracts, Intersect keeps
+   the overlap. The first detector defaults to Intersect so it can narrow the
+   starting selection. Frame edits apply last. Older projects retain their
+   original starting selection and saved operations.
+   Duplicate a mask to try another detector in the same area. Existing manual
+   drawings retain their original Include and Exclude channels. Switching such a
+   mask to a detector uses the union of those drawings as its search area.
+
+   Intensity uses percentages of the image range. Motion thresholds absolute
+   brightness change between adjacent frames. For GrabCut, draw around the
+   subject with some background outside and adjust the inset for the internal
+   foreground seed. Enable **Use shape keys** in **Mask options** to save a shape key, then move the
+   shape on another frame to add a key. Review the sequence to see optical
+   flow tracking and temporal threshold stabilization. These require CPU review.
+3. **Frame … only** corrects the displayed frame. Open **More frame options**
+   for inheritance controls.
+4. **Sequence settings** contains tracking, frame interpolation and subset support
+   options. Review interpolated shapes carefully near splits and merges.
+
+Older sessions open with their enabled full-image detector converted to an
+editable **Imported mask** below existing drawings. Approved masks remain
+available until the setup changes.
+
+Ctrl+Z and Ctrl+Y undo and redo mask edits across frame changes during the
+current visit. Drag the timeline and release to load the new frame.
+
+- **Independent masks** applies the detector to each image. Leave temporal
+  hysteresis off for frame-independent decisions. Texture normalization and Otsu
+  use the zero-strain image.
+- **Smart** uses optical flow to move search areas between frames. New shape
+  keys reset tracking. Neither review mode needs displacement results.
+- **Mask options** controls the closing radius, minimum area and hole filling
+  for the selected mask.
+- Click the area graph or jump to empty frames and area jumps above eight
+  percentage points. Review **Subset support** and **Texture quality** again
+  after setting radius and spacing in Parameters. These estimate source quality.
+  **Test pair** runs a fresh adjacent CPU solve without changing the saved masks.
+
+Approval freezes the masks in a temporary bit-packed file and includes them in
+exported HDF5 sessions. Changing a mask setting or edit requires another review.
+The CPU solver clips the nominal circular subset to the static and source material
+masks. It checks warped pixels against the destination mask, rebuilding the fit
+when pixels drop out. The selectable minimum is 30%, 50% or full coverage.
+These are support criteria, not uncertainty bounds. Gradients and interpolation
+use nearest-material extension outside the masks. Failed measurements stay invalid.
+The support previews cannot predict final displacement or convergence.
+
+**Live centre checks** filters displaced centres during analysis and allows native CUDA. Reviewed
+sequences and their parameter sweeps currently require CPU correlation. With
+Dynamic ROI off the original static subset masking rules apply.
+
+To evaluate against manually labelled material, run
+`python scripts/benchmark_roi_masks.py session.h5 labels`. Use full-size binary
+PNGs named `frame_000000.png` etc. Zero is background. Output reports per-frame
+IoU, precision and recall inside the static ROI for pixels and source grid centres.
 
 Available controls are:
 
 - **Automatic (Otsu):** derive the normalized threshold from the reference
   image. Turn it off to set the threshold manually.
 - **Texture threshold:** a higher value keeps only stronger texture or edges.
+- **Keep low contrast** selects smoother material in Contrast mode. Hover over the
+  image to see the texture score.
+- **Pick material side** in Edge Detection keeps the connected area reached from
+  the clicked pixel without crossing a detected edge or the drawn ROI boundary.
+  The clicked position is fixed in image coordinates. A gap in the edge can
+  connect the two sides.
+- **Keep colour / Reject colour** uses the median CIELAB colour of a clicked
+  5×5 patch. Adjust the ΔE tolerance and inspect the overlay. Colour can be
+  used on its own or combined with a texture method. Video import preserves
+  colour by default. Previously greyscale footage provides brightness alone.
 - **Minimum region size:** remove connected regions smaller than this fraction
   of the largest retained region.
 - **Fill enclosed holes:** restore rejected islands completely enclosed by a
@@ -218,13 +241,11 @@ Available controls are:
   decision for borderline pixels. It is off by default, so the mask is the
   independently thresholded frame shown in the editor.
 - **Include / Exclude overrides:** draw persistent image-space rectangle,
-  polygon, or circle overrides. Like the automatic mask, every override is
-  sampled at the subset centre plus that pair's displacement. Include wins if
-  both channels overlap.
+  polygon, or circle overrides. Reviewed masks apply these before subset
+  truncation. Include wins when both channels overlap in the same layer.
 - **Frame override toolbar:** scrub to any frame with the bottom transport, then
-  draw frame-owned Include/Exclude/Erase corrections or set a threshold used
-  only on that frame. **Replace base** makes the frame Include drawing the
-  complete mask; **Copy previous** duplicates an adjacent frame's correction;
+  draw frame-owned Include/Exclude/Erase corrections.
+  **Copy prev** duplicates an adjacent frame's correction.
   **Set → future** stores the current correction once as the inherited default
   for following frames, while later exact-frame edits still take precedence.
 
@@ -282,6 +303,16 @@ resolution. A wider strain window reduces gradient noise but smooths local strai
 features. Parameters must be selected for the specimen texture, expected motion,
 and feature scale; the defaults are starting points, not universal settings.
 
+In **Parameter study** mode, subset radius, grid spacing, strain window, and
+temporal span can be entered as inclusive ranges with a step. The application
+runs the selected combinations on the same dataset and presents the results in
+the parametric-results view for comparison. Temporal spans use motion-aware
+frame windows; a span of `1` uses each frame directly. **Precompute temporal
+spans during analysis** can be enabled to calculate and save the requested
+temporal results before the comparison view opens. Parametric output can be
+written to a separate selected folder, and completed correlation and temporal
+checkpoints can be reused when a sweep is resumed.
+
 ### 5. Analysis
 
 strainX tracks each current frame from the immediately previous one on a fresh
@@ -327,6 +358,9 @@ The display range can be automatic per frame, global across the sequence, or
 manual. A symmetric-about-zero option is useful for signed component fields.
 Statistics, colourbar values, plots, and exports ignore invalid and non-finite
 pixels rather than treating them as zeros.
+
+For a parametric analysis, the parametric-results view compares the completed
+parameter combinations and lets you inspect the corresponding result sets.
 
 ## Spatial and temporal calibration
 
@@ -377,14 +411,28 @@ frame, a solid colour, or transparency. True alpha transparency is preserved
 only by the PNG image-sequence output; transparent pixels become black in the
 available video codecs.
 
+Temporal averaging is configured from the Parameters page. The selected span
+controls motion-aware frame intervals used for displacement, velocity, strain
+rate, and accumulated strain in the temporal result sequence. Temporal results
+are cached as they are opened and can be exported through the same HDF5 and
+video/image-sequence workflows. Parametric sweeps may also precompute their
+requested temporal spans and store them in the selected parametric output
+folder.
+
 ## Algorithm overview
 
-1. Input images are converted to grayscale and normalized.
+1. Correlation images are decoded at source depth and normalized to greyscale. Colour selection reads the original frame separately.
 2. The CPU path constructs quintic B-spline coefficients for sub-pixel intensity
    interpolation. The GPU path performs its corresponding interpolation and
    solver work in the native C++/CUDA library.
 3. NCC finds an integer-pixel seed estimate when a global or rescue search is
    needed.
+
+The NCC search is used both for initial global seeding and, when configured,
+for rescue of failed subsets. Hole recovery can instead start from a reliable
+neighbouring affine solution; in either case the subset still runs IC-GN and
+must pass the normal correlation cutoff. The search and rescue radii are
+measured in pixels and are separate from the subset radius and grid spacing.
 4. Inverse-compositional Gauss–Newton minimizes ZNSSD for each circular subset.
 5. Reliability-guided propagation prioritizes the best converged subsets and
    warm-starts neighbouring points. Each new pair resets spatial eligibility;
@@ -423,8 +471,8 @@ checks require their local sample frames.
   loss.
 - Reliable measurement requires a suitable random, high-contrast speckle pattern
   and enough subset support inside the ROI.
-- Dynamic ROI is a texture heuristic, not material segmentation. Inspect its
-  reference preview and use manual overrides where needed.
+- Automatic detectors can confuse material and tool surfaces. Review the
+  sequence and correct boundaries before approving the masks.
 - Accumulated strain exists only along continuously valid paths that crossed the
   selected strain-origin region. A lost path is terminated rather than having a
   missing strain increment fabricated; continuous seeding supplies later paths.

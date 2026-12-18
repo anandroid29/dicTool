@@ -20,19 +20,10 @@ if TYPE_CHECKING:
 from strainx.ui.components import FooterButton
 from strainx.ui.image_importer import ImageSequenceImporterDialog
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BG, C_BORDER, C_CARD, C_SUCCESS, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
-
-_C_ACCENT = C_ACCENT
-_C_BG = C_BG
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_SUCCESS = C_SUCCESS
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
+from strainx.ui.theme import (
+    C_ACCENT, C_BG, C_BORDER, C_CARD, C_SUCCESS,
+    C_SURFACE, C_TEXT, C_TEXT2,
+)
 
 
 # When an export folder contains two encodings of the same numbered frame
@@ -122,11 +113,11 @@ class _ImportCard(QFrame):
                            QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._normal_style = (
-            f"QFrame#importCard {{ background:{_C_CARD}; border:1px solid {_C_BORDER}; "
+            f"QFrame#importCard {{ background:{C_CARD}; border:1px solid {C_BORDER}; "
             f"border-radius:3px; }}"
         )
         self._hover_style = (
-            f"QFrame#importCard {{ background:#31353a; border:1px solid {_C_ACCENT}; "
+            f"QFrame#importCard {{ background:#31353a; border:1px solid {C_ACCENT}; "
             f"border-radius:3px; }}"
         )
         self.setStyleSheet(self._normal_style)
@@ -145,13 +136,13 @@ class _ImportCard(QFrame):
 
         t = QLabel(title)
         t.setStyleSheet(
-            f"color:{_C_TEXT}; font-size:17px; font-weight:700; "
+            f"color:{C_TEXT}; font-size:17px; font-weight:700; "
             "background:transparent; border:none;")
         lay.addWidget(t)
 
         s = QLabel(subtitle)
         s.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:11px; line-height:1.35; "
+            f"color:{C_TEXT2}; font-size:11px; line-height:1.35; "
             "background:transparent; border:none;")
         s.setWordWrap(True)
         lay.addWidget(s)
@@ -159,7 +150,7 @@ class _ImportCard(QFrame):
         lay.addStretch()
         action_label = QLabel(action.upper())
         action_label.setStyleSheet(
-            f"color:{_C_ACCENT}; font-size:10px; font-weight:700; "
+            f"color:{C_ACCENT}; font-size:10px; font-weight:700; "
             "letter-spacing:0.8px; background:transparent; border:none;")
         lay.addWidget(action_label)
 
@@ -205,14 +196,14 @@ class WelcomePage(QWidget):
         root.setSpacing(0)
         self.setObjectName("welcomePage")
         self.setStyleSheet(
-            f"QWidget#welcomePage{{background:{_C_BG};}}"
+            f"QWidget#welcomePage{{background:{C_BG};}}"
             "QWidget#welcomePage QLabel{background:transparent;}"
         )
 
         hero = QWidget()
         hero.setObjectName("welcomeHero")
         hero.setStyleSheet(
-            f"QWidget#welcomeHero {{ background:{_C_SURFACE}; }} "
+            f"QWidget#welcomeHero {{ background:{C_SURFACE}; }} "
             "QWidget#welcomeHero QLabel { background:transparent; }")
         hero_lay = QVBoxLayout(hero)
         hero_lay.setContentsMargins(64, 30, 64, 28)
@@ -226,14 +217,14 @@ class WelcomePage(QWidget):
 
         logo = QLabel("Measure motion. Quantify deformation.")
         logo.setStyleSheet(
-            f"color:{_C_TEXT}; font-size:30px; font-weight:750;"
+            f"color:{C_TEXT}; font-size:30px; font-weight:750;"
         )
         hero_lay.addWidget(logo)
 
         tagline = QLabel(
             "Digital image correlation for displacement, velocity, strain "
             "rate and accumulated strain.")
-        tagline.setStyleSheet(f"color:{_C_TEXT2}; font-size:13px;")
+        tagline.setStyleSheet(f"color:{C_TEXT2}; font-size:13px;")
         tagline.setWordWrap(True)
         hero_lay.addWidget(tagline)
 
@@ -253,7 +244,7 @@ class WelcomePage(QWidget):
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"background:{_C_BORDER}; max-height:1px;")
+        sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
         root.addWidget(sep)
 
         body = QWidget()
@@ -263,11 +254,11 @@ class WelcomePage(QWidget):
 
         section_title = QLabel("Choose a data source")
         section_title.setStyleSheet(
-            f"color:{_C_TEXT}; font-size:18px; font-weight:700;")
+            f"color:{C_TEXT}; font-size:18px; font-weight:700;")
         body_lay.addWidget(section_title)
         section_copy = QLabel(
             "Start from a recording, an image sequence, or a saved session.")
-        section_copy.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        section_copy.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         body_lay.addWidget(section_copy)
 
         cards_row = QHBoxLayout()
@@ -320,17 +311,17 @@ class WelcomePage(QWidget):
 
         self._status_ref = QLabel("")
         self._status_ref.setStyleSheet(
-            f"color:{_C_TEXT}; font-size:12px; background:transparent; border:none;")
+            f"color:{C_TEXT}; font-size:12px; background:transparent; border:none;")
         status_lay.addWidget(self._status_ref)
 
         self._status_def = QLabel("")
         self._status_def.setStyleSheet(
-            f"color:{_C_TEXT}; font-size:12px; background:transparent; border:none;")
+            f"color:{C_TEXT}; font-size:12px; background:transparent; border:none;")
         status_lay.addWidget(self._status_def)
 
         self._status_fps = QLabel("")
         self._status_fps.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:11px; background:transparent; border:none;")
+            f"color:{C_TEXT2}; font-size:11px; background:transparent; border:none;")
         status_lay.addWidget(self._status_fps)
 
         body_lay.addWidget(self._status_box)
@@ -341,8 +332,8 @@ class WelcomePage(QWidget):
         footer = QWidget()
         footer.setObjectName("welcomeFooter")
         footer.setStyleSheet(
-            f"QWidget#welcomeFooter{{background:{_C_SURFACE};"
-            f"border-top:1px solid {_C_BORDER};}}")
+            f"QWidget#welcomeFooter{{background:{C_SURFACE};"
+            f"border-top:1px solid {C_BORDER};}}")
         footer_lay = QHBoxLayout(footer)
         footer_lay.setContentsMargins(60, 14, 60, 14)
         modes = QPushButton("← Analysis modes")
@@ -621,10 +612,10 @@ class WelcomePage(QWidget):
     def _update_status(self, ref: str, defs: list, fps: float) -> None:
         self._status_ref.setText(f"Reference: {os.path.basename(ref)}")
         self._status_ref.setStyleSheet(
-            f"color:{_C_SUCCESS}; font-size:12px; background:transparent; border:none;")
+            f"color:{C_SUCCESS}; font-size:12px; background:transparent; border:none;")
         self._status_def.setText(f"{len(defs)} deformed frame{'s' if len(defs)!=1 else ''} loaded")
         self._status_def.setStyleSheet(
-            f"color:{_C_SUCCESS}; font-size:12px; background:transparent; border:none;")
+            f"color:{C_SUCCESS}; font-size:12px; background:transparent; border:none;")
         if fps > 1.0:
             time_text = (f"Effective sample rate: {fps:.2f} fps  ·  "
                          f"Δt = {1000/fps:.1f} ms per frame")

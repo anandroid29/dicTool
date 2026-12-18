@@ -20,32 +20,25 @@ if TYPE_CHECKING:
 
 from strainx.ui.image_canvas import ImageCanvas
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_SUCCESS, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
-
-_C_ACCENT = C_ACCENT
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_SUCCESS = C_SUCCESS
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
+from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
 
 
-from strainx.core.cuda_native import native_cuda_library_present
+from strainx import CPU_ONLY
 
 # Library presence is a filesystem-only UI check. The analysis worker performs
 # authoritative driver/device validation when CUDA execution is chosen.
-_HAS_GPU = native_cuda_library_present()
+_HAS_GPU = False
+if not CPU_ONLY:
+    from strainx.core.cuda_native import native_cuda_library_present
+
+    _HAS_GPU = native_cuda_library_present()
 
 
 
 def _section_label(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setStyleSheet(
-        f"color:{_C_TEXT3}; font-size:9px; font-weight:700; "
+        f"color:{C_TEXT3}; font-size:9px; font-weight:700; "
         f"text-transform:uppercase; letter-spacing:0.8px;"
     )
     return lbl
@@ -64,7 +57,7 @@ def _param_row(label: str, tooltip: str, widget: QWidget, unit: str = "") -> QHB
     row = QHBoxLayout()
     row.setSpacing(8)
     lbl = QLabel(label)
-    lbl.setStyleSheet(f"color:{_C_TEXT}; font-size:12px;")
+    lbl.setStyleSheet(f"color:{C_TEXT}; font-size:12px;")
     lbl.setToolTip(tooltip)
     lbl.setFixedWidth(_LABEL_W)
     row.addWidget(lbl)
@@ -73,7 +66,7 @@ def _param_row(label: str, tooltip: str, widget: QWidget, unit: str = "") -> QHB
     widget.setToolTip(tooltip)
     row.addWidget(widget)
     u = QLabel(unit)
-    u.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+    u.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
     u.setFixedWidth(_UNIT_W)
     row.addWidget(u)
     row.addStretch()
@@ -100,7 +93,7 @@ class _RangeEditor(QWidget):
                 (("FROM", start), ("TO", stop), ("STEP", step))):
             label = QLabel(caption)
             label.setStyleSheet(
-                f"color:{_C_TEXT3};font-size:9px;font-weight:700;")
+                f"color:{C_TEXT3};font-size:9px;font-weight:700;")
             layout.addWidget(label, 0, column)
             spin = QSpinBox()
             spin.setRange(minimum if column < 2 else 1, maximum)
@@ -180,8 +173,8 @@ class ParamsPage(QWidget):
         top.setObjectName("paramsTopBar")
         top.setFixedHeight(52)
         top.setStyleSheet(
-            f"QWidget#paramsTopBar{{background:{_C_SURFACE};"
-            f"border-bottom:1px solid {_C_BORDER};}}")
+            f"QWidget#paramsTopBar{{background:{C_SURFACE};"
+            f"border-bottom:1px solid {C_BORDER};}}")
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
 
@@ -191,7 +184,7 @@ class ParamsPage(QWidget):
         top_lay.addWidget(back)
 
         title = QLabel("Step 4  ·  Analysis parameters")
-        title.setStyleSheet(f"color:{_C_TEXT}; font-size:13px; font-weight:600;")
+        title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
         top_lay.addWidget(title)
         top_lay.addStretch()
 
@@ -214,8 +207,8 @@ class ParamsPage(QWidget):
         right.setObjectName("paramsSidePanel")
         right.setMinimumWidth(_PANEL_W - 4)
         right.setStyleSheet(
-            f"QWidget#paramsSidePanel {{ background:{_C_SURFACE}; "
-            f"border-left:1px solid {_C_BORDER}; }}")
+            f"QWidget#paramsSidePanel {{ background:{C_SURFACE}; "
+            f"border-left:1px solid {C_BORDER}; }}")
         right_lay = QVBoxLayout(right)
         right_lay.setContentsMargins(20, 18, 20, 18)
         right_lay.setSpacing(12)
@@ -273,11 +266,11 @@ class ParamsPage(QWidget):
         self._dyn_btn.setFixedHeight(28)
         self._dyn_btn.clicked.connect(self._wizard.go_dynamic_roi)
         right_lay.addLayout(_param_row(
-            "Dynamic ROI", "Per-frame texture masking, configured in Step 3.\n"
+            "Dynamic ROI", "Per-frame mask layers, configured in Step 3.\n"
             "Useful for cutting experiments where material is removed.",
             self._dyn_btn, ""))
         self._dyn_lbl = QLabel("")
-        self._dyn_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._dyn_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         self._dyn_lbl.setWordWrap(True)
         right_lay.addWidget(self._dyn_lbl)
 
@@ -334,7 +327,7 @@ class ParamsPage(QWidget):
         right_lay.addWidget(self._precompute_temporal)
         self._disk_lbl = QLabel("Estimated output storage: waiting for image and ROI")
         self._disk_lbl.setWordWrap(True)
-        self._disk_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:10px;")
+        self._disk_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
         self._disk_lbl.setToolTip(
             "The range estimates compressed correlation data, strain caches, "
             "and the temporal HDF5 cache if every requested span/window is "
@@ -441,8 +434,8 @@ class ParamsPage(QWidget):
         self._order_note = QLabel("")
         self._order_note.setWordWrap(True)
         self._order_note.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:10px; background:{_C_CARD};"
-            f" border:1px solid {_C_BORDER}; border-radius:3px; padding:6px;")
+            f"color:{C_TEXT2}; font-size:10px; background:{C_CARD};"
+            f" border:1px solid {C_BORDER}; border-radius:3px; padding:6px;")
         self._order_note.setVisible(False)
         right_lay.addWidget(self._order_note)
 
@@ -468,9 +461,12 @@ class ParamsPage(QWidget):
 
         # Grid preview label
         self._grid_lbl = QLabel("")
-        self._grid_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._grid_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         self._grid_lbl.setWordWrap(True)
         right_lay.addWidget(self._grid_lbl)
+        self._check_masks = QPushButton("Inspect subsets and test a pair")
+        self._check_masks.clicked.connect(self._inspect_masks)
+        right_lay.addWidget(self._check_masks)
 
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
@@ -479,9 +475,9 @@ class ParamsPage(QWidget):
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
         right_scroll.setFixedWidth(_PANEL_W)
         right_scroll.setStyleSheet(
-            f"QScrollArea{{background:{_C_SURFACE}; border-left:1px solid {_C_BORDER};}}"
-            f"QScrollBar:vertical{{background:{_C_SURFACE}; width:10px;}}"
-            f"QScrollBar::handle:vertical{{background:{_C_BORDER}; border-radius:5px; min-height:28px;}}")
+            f"QScrollArea{{background:{C_SURFACE}; border-left:1px solid {C_BORDER};}}"
+            f"QScrollBar:vertical{{background:{C_SURFACE}; width:10px;}}"
+            f"QScrollBar::handle:vertical{{background:{C_BORDER}; border-radius:5px; min-height:28px;}}")
         right_scroll.setWidget(right)
         body_lay.addWidget(right_scroll)
         root.addWidget(body, 1)
@@ -491,8 +487,8 @@ class ParamsPage(QWidget):
         footer.setObjectName("paramsFooter")
         footer.setFixedHeight(58)
         footer.setStyleSheet(
-            f"QWidget#paramsFooter{{background:{_C_SURFACE};"
-            f"border-top:1px solid {_C_BORDER};}}")
+            f"QWidget#paramsFooter{{background:{C_SURFACE};"
+            f"border-top:1px solid {C_BORDER};}}")
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(20, 0, 20, 0)
         foot_lay.addStretch()
@@ -507,8 +503,8 @@ class ParamsPage(QWidget):
         if _HAS_GPU:
             self._gpu_chk.setChecked(bool(getattr(self._wizard, "use_gpu", True)))
             self._gpu_chk.setStyleSheet(
-                f"QPushButton:checked {{ background: {_C_ACCENT}; color: #ffffff; border: none; border-radius:3px; padding: 0 12px; }}"
-                f"QPushButton:!checked {{ background: transparent; color: {_C_TEXT2}; border: 1px solid {_C_BORDER}; border-radius:3px; padding: 0 12px; }}"
+                f"QPushButton:checked {{ background: {C_ACCENT}; color: #ffffff; border: none; border-radius:3px; padding: 0 12px; }}"
+                f"QPushButton:!checked {{ background: transparent; color: {C_TEXT2}; border: 1px solid {C_BORDER}; border-radius:3px; padding: 0 12px; }}"
             )
             self._gpu_chk.setToolTip(
                 "The native CUDA runtime is built. The NVIDIA device and "
@@ -517,13 +513,14 @@ class ParamsPage(QWidget):
             self._gpu_chk.setChecked(False)
             self._gpu_chk.setEnabled(False)
             self._gpu_chk.setStyleSheet(
-                f"background: transparent; color: {_C_BORDER}; border: 1px solid {_C_BORDER}; border-radius:3px; padding: 0 12px;"
+                f"background: transparent; color: {C_BORDER}; border: 1px solid {C_BORDER}; border-radius:3px; padding: 0 12px;"
             )
             self._gpu_chk.setToolTip(
                 "Native CUDA library not built. Run scripts/build_cuda.py "
                 "from the repository root.")
 
         foot_lay.addWidget(self._gpu_chk)
+        self._gpu_chk.setVisible(not CPU_ONLY)
 
         self._run_btn = FooterButton("▶  Run Analysis")
         self._run_btn.setProperty("class", "run")
@@ -537,6 +534,18 @@ class ParamsPage(QWidget):
     # ------------------------------------------------------------------
         # Initial sync now that every widget exists (the note references _gpu_chk).
         self._update_order_note()
+
+    def _inspect_masks(self):
+        from .roi_review import Review
+        self._on_param_changed()
+        a = self._wizard.analysis
+        review = Review(self, a, a.approved_masks, a.strain_start_frame)
+        review.view.setCurrentText("Subset support")
+        review.edit.hide()
+        review.approve.setText("Close")
+        review.exec()
+        review.timer.stop()
+        review.deleteLater()
 
     def on_enter(self) -> None:
         parametric = getattr(self._wizard, "analysis_mode", None) == "parametric"
@@ -620,6 +629,15 @@ class ParamsPage(QWidget):
             p, "hole_recovery", "neighbour")).lower())
         self._cb_hole_recovery.setCurrentIndex(max(0, recovery_index))
         self._cb_hole_recovery.blockSignals(False)
+        reviewed = getattr(self._wizard.analysis, "approved_masks", None) is not None
+        self._check_masks.setVisible(reviewed)
+        self._gpu_chk.setEnabled(_HAS_GPU and not reviewed)
+        if reviewed:
+            self._gpu_chk.setChecked(False)
+            self._wizard.use_gpu = False
+            self._gpu_chk.setText("CPU · two-frame subset masking")
+        elif _HAS_GPU:
+            self._gpu_chk.setText("Use native C++/CUDA acceleration")
         if self._gpu_chk.isEnabled():
             self._gpu_chk.blockSignals(True)
             self._gpu_chk.setChecked(bool(getattr(
@@ -681,15 +699,10 @@ class ParamsPage(QWidget):
         if method in ("None", None):
             self._dyn_lbl.setText("Off. Every pixel of the ROI is analysed in every frame.")
         else:
-            thr = getattr(p, "dynamic_roi_threshold", None)
-            thr_txt = "automatic threshold" if thr is None else f"threshold {thr*100:.0f}%"
             a = self._wizard.analysis
-            n_inc = int(a.dynamic_include_mask.sum()) if a.dynamic_include_mask is not None else 0
-            n_exc = int(a.dynamic_exclude_mask.sum()) if a.dynamic_exclude_mask is not None else 0
-            extra = ""
-            if n_inc or n_exc:
-                extra = f", {n_inc:,} px forced in / {n_exc:,} px forced out"
-            self._dyn_lbl.setText(f"{method}, {thr_txt}{extra}.")
+            count = sum(layer["enabled"] for layer in getattr(a, "fixed_layers", []))
+            state = "Reviewed" if getattr(a, "approved_masks", None) is not None else "Live"
+            self._dyn_lbl.setText(f"{state} · {count} enabled mask(s)" if method == "Layers" else method)
 
         if hasattr(self._canvas, "set_subset_radius"):
             self._canvas.set_subset_radius(p.subset_radius)
@@ -821,7 +834,7 @@ class ParamsPage(QWidget):
     def _separator(self) -> QFrame:
         f = QFrame()
         f.setFrameShape(QFrame.Shape.HLine)
-        f.setStyleSheet(f"background:{_C_BORDER}; max-height:1px;")
+        f.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
         return f
 
     def _on_order_changed(self) -> None:

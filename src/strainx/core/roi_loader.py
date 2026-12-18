@@ -54,22 +54,9 @@ def load_roi_mask(path: str,
 
 def _load_image(path: str) -> np.ndarray:
     """Load image file and threshold at 50 % of max (matches MATLAB im2bw)."""
-    try:
-        from PIL import Image as PILImage
-        img = PILImage.open(path).convert("L")
-        arr = np.asarray(img, dtype=np.float64)
-        return arr > (arr.max() * 0.5)
-    except ImportError:
-        pass
-    try:
-        import cv2
-        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-        if img is None:
-            raise IOError(f"Cannot read: {path}")
-        return img > int(img.max() * 0.5)
-    except ImportError:
-        pass
-    raise ImportError("Install Pillow or opencv-python to load image ROI files.")
+    from .analysis import _load_image as load_intensity
+    image = load_intensity(path)
+    return image > 0.5 * image.max()
 
 
 def _load_npy(path: str) -> np.ndarray:

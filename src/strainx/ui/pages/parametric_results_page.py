@@ -12,8 +12,8 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QScrollArea,
+    QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QMessageBox, QPushButton, QRadioButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget, QSplitter,
     QStackedWidget, QProgressDialog, QLineEdit,
 )
@@ -224,9 +224,6 @@ class ParametricResultsPage(QWidget):
         self._curve_noise_results = []
         self._probe_frozen = False
         self._latest_probe_coordinate = None
-        self._view_restore_timer = QTimer(self)
-        self._view_restore_timer.setSingleShot(True)
-        self._view_restore_timer.timeout.connect(self._restore_linked_view)
         self._grid_shape_timer = QTimer(self)
         self._grid_shape_timer.setSingleShot(True)
         self._grid_shape_timer.timeout.connect(self._apply_grid_shape)
@@ -422,8 +419,6 @@ class ParametricResultsPage(QWidget):
         title.setStyleSheet(
             f"color:{C_TEXT3};font-size:9px;font-weight:700;letter-spacing:1px;")
         side.addWidget(title)
-        self._cases = QListWidget()
-        self._cases.itemChanged.connect(self._selection_changed)
         self._axis_x = QComboBox()
         for label, value in (("Subset radius r", "radius"),
                              ("Grid spacing", "grid"),
@@ -439,7 +434,6 @@ class ParametricResultsPage(QWidget):
                              ("Temporal span", "temporal")):
             self._axis_y.addItem(label, value)
         self._axis_y.currentIndexChanged.connect(self._axes_changed)
-        self._cases.setVisible(False)
         side.addWidget(QLabel("Graph x axis"))
         side.addWidget(self._axis_x)
         self._axis_x_range, self._axis_x_min, self._axis_x_max = (
@@ -490,7 +484,6 @@ class ParametricResultsPage(QWidget):
         self._summary_mode.addItem("ROI median", "median")
         self._summary_mode.currentIndexChanged.connect(
             lambda *_: self._update_plot(self._loaded, self._selected()))
-        side.addWidget(self._cases, 0)
         side.addStretch(1)
         self._cache_note = QLabel(
             "Temporal results are saved when viewed.")
@@ -712,19 +705,6 @@ class ParametricResultsPage(QWidget):
         self._linked_state = (0.5, 0.5, 1.0)
         self._global_ranges.clear()
         self._image_cache.clear()
-        self._cases.blockSignals(True)
-        self._cases.clear()
-        for index, case in enumerate(sweep.cases):
-            item = QListWidgetItem(case.label)
-            item.setData(Qt.ItemDataRole.UserRole, index)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if index < 4 else Qt.CheckState.Unchecked)
-            item.setToolTip(
-                f"Mean valid coverage: {case.mean_valid_fraction:.1%}\n"
-                f"Median ZNSSD: {case.median_corr:.5g}\n{case.path}")
-            self._cases.addItem(item)
-        self._cases.blockSignals(False)
         self._fill_axis_range(self._axis_x_min, self._axis_x_max,
                               sweep, self._axis_x.currentData())
         self._fill_axis_range(self._axis_y_min, self._axis_y_max,
@@ -897,18 +877,8 @@ class ParametricResultsPage(QWidget):
         self.refresh()
 
     def _fit_all(self) -> None:
-        if self._sweep is None:
-            return
-        self._linked_state = (0.5, 0.5, 1.0)
-        self._restore_linked_view()
-
-    def _restore_linked_view(self) -> None:
-        if self._linked_state is None:
-            return
-        for key in self._visible_keys():
-            panel = self._panels.get(key)
-            if panel is not None:
-                panel.canvas.set_view_state(self._linked_state)
+        if self._sweep is not None:
+            self._linked_view_changed(0.5, 0.5, 1.0)
 
     def _set_sidebar_collapsed(self, collapsed: bool) -> None:
         self._sidebar.setVisible(not collapsed)
@@ -962,14 +932,6 @@ class ParametricResultsPage(QWidget):
                     if allowed:
                         combos.append((case_index, int(window), int(span)))
         return combos
-
-    def _check_all(self, checked: bool) -> None:
-        self._cases.blockSignals(True)
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        for index in range(self._cases.count()):
-            self._cases.item(index).setCheckState(state)
-        self._cases.blockSignals(False)
-        self._selection_changed()
 
     def _selection_changed(self, *_args) -> None:
         self._global_ranges.clear()
@@ -1397,10 +1359,6 @@ class ParametricResultsPage(QWidget):
         visible = set(visible_keys)
         for index, panel in self._panels.items():
             panel.setVisible(index in visible)
-        # Splitter/layout geometry is finalized after this call returns. Apply
-        # the normalized view once more afterward so reparenting or resizing a
-        # card cannot alter its image-space center.
-        self._view_restore_timer.start(0)
 
     def _column_splitter_moved(self, source: QSplitter) -> None:
         sizes = source.sizes()

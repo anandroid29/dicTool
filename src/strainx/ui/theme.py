@@ -122,7 +122,7 @@ QPushButton {{
     color: {C_TEXT};
     border: 1px solid {C_BORDER};
     border-radius: {RADIUS};
-    padding: 7px 16px;
+    padding: 3px 6px;
     font-size: 12px;
     font-weight: 500;
 }}
@@ -149,7 +149,7 @@ QPushButton[class="run"] {{
     border: none;
     font-weight: 700;
     font-size: 13px;
-    padding: 10px 28px;
+    padding: 5px 12px;
     border-radius: {RADIUS};
 }}
 QPushButton[class="run"]:hover   {{ background: {C_RUN_H}; }}

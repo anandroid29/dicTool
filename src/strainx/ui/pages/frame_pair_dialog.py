@@ -16,38 +16,29 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
 )
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_RAISED, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3, C_WARNING
-
-_C_ACCENT = C_ACCENT
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_RAISED = C_RAISED
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
-_C_WARN = C_WARNING
+from strainx.ui.theme import (
+    C_ACCENT, C_BORDER, C_CARD, C_RAISED, C_SURFACE,
+    C_TEXT, C_TEXT2, C_TEXT3, C_WARNING,
+)
 
 
 
 _BTN = (
-    f"QPushButton {{ background:{_C_CARD}; color:{_C_TEXT}; "
-    f"border:1px solid {_C_BORDER}; border-radius:3px; font-size:11px; "
+    f"QPushButton {{ background:{C_CARD}; color:{C_TEXT}; "
+    f"border:1px solid {C_BORDER}; border-radius:3px; font-size:11px; "
     f"padding:5px 12px; }} "
-    f"QPushButton:hover {{ background:{_C_RAISED}; }} "
-    f"QPushButton:disabled {{ color:{_C_TEXT3}; }}"
+    f"QPushButton:hover {{ background:{C_RAISED}; }} "
+    f"QPushButton:disabled {{ color:{C_TEXT3}; }}"
 )
 _BTN_ACCENT = (
-    f"QPushButton {{ background:{_C_ACCENT}; color:#fff; border:none; "
+    f"QPushButton {{ background:{C_ACCENT}; color:#fff; border:none; "
     f"border-radius:3px; font-size:12px; font-weight:700; padding:6px 18px; }} "
     f"QPushButton:hover {{ background:#74a6c9; }} "
-    f"QPushButton:disabled {{ background:{_C_CARD}; color:{_C_TEXT3}; }}"
+    f"QPushButton:disabled {{ background:{C_CARD}; color:{C_TEXT3}; }}"
 )
 _SPIN = (
-    f"QSpinBox {{ background:{_C_CARD}; color:{_C_TEXT}; "
-    f"border:1px solid {_C_BORDER}; border-radius:3px; padding:4px 6px; "
+    f"QSpinBox {{ background:{C_CARD}; color:{C_TEXT}; "
+    f"border:1px solid {C_BORDER}; border-radius:3px; padding:4px 6px; "
     f"font-size:11px; }}"
 )
 
@@ -66,17 +57,17 @@ class FramePairDialog(QDialog):
         self.setMinimumWidth(520)
         self.setModal(True)
         self.setStyleSheet(
-            f"QDialog {{ background:{_C_SURFACE}; }} "
-            f"QLabel {{ background:transparent; color:{_C_TEXT}; font-size:11px; }} "
-            f"QGroupBox {{ color:{_C_TEXT2}; font-size:10px; font-weight:700; "
-            f"  border:1px solid {_C_BORDER}; border-radius:3px; "
+            f"QDialog {{ background:{C_SURFACE}; }} "
+            f"QLabel {{ background:transparent; color:{C_TEXT}; font-size:11px; }} "
+            f"QGroupBox {{ color:{C_TEXT2}; font-size:10px; font-weight:700; "
+            f"  border:1px solid {C_BORDER}; border-radius:3px; "
             f"  margin-top:8px; padding-top:12px; }} "
             f"QGroupBox::title {{ subcontrol-origin:margin; left:8px; }} "
-            f"QListWidget {{ background:{_C_CARD}; color:{_C_TEXT}; "
-            f"  border:1px solid {_C_BORDER}; border-radius:3px; font-size:11px; }} "
+            f"QListWidget {{ background:{C_CARD}; color:{C_TEXT}; "
+            f"  border:1px solid {C_BORDER}; border-radius:3px; font-size:11px; }} "
             f"QListWidget::item {{ padding:4px 6px; }} "
-            f"QListWidget::item:selected {{ background:{_C_RAISED}; "
-            f"  border-left:2px solid {_C_ACCENT}; }}"
+            f"QListWidget::item:selected {{ background:{C_RAISED}; "
+            f"  border-left:2px solid {C_ACCENT}; }}"
         )
 
         self._n = int(n_frames)
@@ -98,7 +89,7 @@ class FramePairDialog(QDialog):
         root.setSpacing(10)
 
         title = QLabel("Build a smoothed frame-pair sequence")
-        title.setStyleSheet(f"color:{_C_TEXT}; font-size:15px; font-weight:700;")
+        title.setStyleSheet(f"color:{C_TEXT}; font-size:15px; font-weight:700;")
         root.addWidget(title)
 
         sub = QLabel(
@@ -108,12 +99,12 @@ class FramePairDialog(QDialog):
             "displacement rather than copied from either endpoint."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        sub.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         root.addWidget(sub)
 
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet(f"background:{_C_BORDER}; max-height:1px;")
+        line.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
         root.addWidget(line)
 
         # ── Add a single pair ──────────────────────────────────────────
@@ -143,7 +134,7 @@ class FramePairDialog(QDialog):
         ag.addWidget(add_btn, 0, 4)
 
         self._add_note = QLabel("")
-        self._add_note.setStyleSheet(f"color:{_C_TEXT2}; font-size:10px;")
+        self._add_note.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
         ag.addWidget(self._add_note, 1, 0, 1, 5)
         root.addWidget(add_grp)
 
@@ -213,7 +204,7 @@ class FramePairDialog(QDialog):
         sg.addWidget(self._strain_window, 0, 1)
         self._strain_note = QLabel("")
         self._strain_note.setWordWrap(True)
-        self._strain_note.setStyleSheet(f"color:{_C_TEXT2}; font-size:10px;")
+        self._strain_note.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
         sg.addWidget(self._strain_note, 1, 0, 1, 2)
         root.addWidget(strain_grp)
 
@@ -226,7 +217,7 @@ class FramePairDialog(QDialog):
 
         row = QHBoxLayout()
         self._count_lbl = QLabel("")
-        self._count_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._count_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         row.addWidget(self._count_lbl)
         row.addStretch()
         rm_btn = QPushButton("Remove selected")
@@ -271,7 +262,7 @@ class FramePairDialog(QDialog):
         a, b = self._a_spin.value(), self._b_spin.value()
         if a == b:
             self._add_note.setText(
-                f"<span style='color:{_C_WARN}'>A pair needs two different frames.</span>")
+                f"<span style='color:{C_WARNING}'>A pair needs two different frames.</span>")
         else:
             self._add_note.setText(
                 f"Δt = {self._interval_text(a, b)}  ·  spans {abs(b - a)} frame(s)")

@@ -23,13 +23,13 @@ from PyQt6.QtCore import (
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QDialog,
     QSlider, QComboBox, QCheckBox, QFrame, QSizePolicy,
-    QFileDialog, QMessageBox, QSpinBox, QToolButton, QProgressDialog, QProgressBar,
-    QListWidget, QListWidgetItem, QGroupBox, QGridLayout, QDoubleSpinBox,
+    QFileDialog, QMessageBox, QSpinBox, QToolButton, QProgressBar,
+    QListWidget, QListWidgetItem, QGridLayout, QDoubleSpinBox,
     QRadioButton, QButtonGroup,
 )
 
 from strainx.core.stats import field_summary, robust_limits
-from strainx.core.compact_field import finite_values, CompactField, CompactMask
+from strainx.core.compact_field import finite_values, CompactField
 from strainx.core.units import LENGTH_UNIT_ORDER
 from strainx.ui import render
 from strainx.ui.components import ResultColorBar
@@ -37,7 +37,7 @@ from strainx.ui.render import RangeSpec
 from strainx.ui.result_controls import (
     CMAPS, DEFAULT_CMAP, DEFAULT_COVERAGE_TEXT, FieldFamilySelector,
     RESULT_FIELDS as FIELDS, RESULT_FIELD_GROUPS as FIELD_GROUPS,
-    field_group as _shared_field_group, field_short as _field_short,
+    field_short as _field_short,
 )
 
 if TYPE_CHECKING:
@@ -45,21 +45,10 @@ if TYPE_CHECKING:
 
 from strainx.ui.image_canvas import ImageCanvas, marker_color
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BG, C_BORDER, C_CARD, C_RAISED, C_SUCCESS, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3, C_WARNING
-
-_C_ACCENT = C_ACCENT
-_C_BG = C_BG
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_RAISED = C_RAISED
-_C_SUCCESS = C_SUCCESS
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
-_C_WARN = C_WARNING
+from strainx.ui.theme import (
+    C_ACCENT, C_BORDER, C_CARD, C_RAISED, C_SUCCESS,
+    C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3, C_WARNING,
+)
 
 
 
@@ -67,10 +56,6 @@ _ACCUMULATED_STRAIN_FIELDS = {
     "Exx_inf", "Eyy_inf", "Exy_inf", "Gxy_inf", "Eeff_inf",
     "Exx_gl", "Eyy_gl", "Exy_gl", "Gxy_gl", "Eeff_gl",
 }
-
-def _group_of(field: str) -> str:
-    return _shared_field_group(field, FIELD_GROUPS)
-
 
 def _interpolate_between_subset_centres(
         arr: np.ndarray, x: int, y: int, spacing: int, origin: int
@@ -600,7 +585,7 @@ class ResultsPage(QWidget):
         self._scrub_timer = QTimer(self)
         self._scrub_timer.setSingleShot(True)
         self._scrub_timer.setInterval(35)
-        self._scrub_timer.timeout.connect(self._render_scrubbed_frame)
+        self._scrub_timer.timeout.connect(self._refresh_overlay)
         # Colour-scale mode. Radio buttons, not checkboxes: the three are
         # mutually exclusive, and as checkboxes they suggested combinations that
         # do not exist (ticking both "Static" and "Range" only ever meant
@@ -639,8 +624,8 @@ class ResultsPage(QWidget):
         top = QWidget()
         top.setObjectName("resultsTopBar")
         top.setStyleSheet(
-            f"QWidget#resultsTopBar{{background:{_C_SURFACE};"
-            f"border-bottom:1px solid {_C_BORDER};}}")
+            f"QWidget#resultsTopBar{{background:{C_SURFACE};"
+            f"border-bottom:1px solid {C_BORDER};}}")
         top_outer = QVBoxLayout(top)
         top_outer.setContentsMargins(14, 5, 14, 5)
         top_outer.setSpacing(4)
@@ -652,7 +637,7 @@ class ResultsPage(QWidget):
 
         row_sep = QFrame()
         row_sep.setFrameShape(QFrame.Shape.HLine)
-        row_sep.setStyleSheet(f"background:{_C_BORDER}; max-height:1px; border:none;")
+        row_sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px; border:none;")
         top_outer.addWidget(row_sep)
 
         disp_lay = QHBoxLayout()       # row 2 — how it is drawn
@@ -681,14 +666,14 @@ class ResultsPage(QWidget):
 
         vsep1 = QFrame()
         vsep1.setFrameShape(QFrame.Shape.VLine)
-        vsep1.setStyleSheet(f"background:{_C_BORDER}; max-width:1px;")
+        vsep1.setStyleSheet(f"background:{C_BORDER}; max-width:1px;")
         top_lay.addWidget(vsep1)
         top_lay.addSpacing(12)
 
         self._streak_chk = QCheckBox("Streaklines")
         self._streak_chk.setToolTip(
             "Trace trajectories from markers placed on the image.")
-        self._streak_chk.setStyleSheet(f"color:{_C_ACCENT}; font-size: 12px; font-weight: 800;")
+        self._streak_chk.setStyleSheet(f"color:{C_ACCENT}; font-size: 12px; font-weight: 800;")
         self._streak_chk.toggled.connect(self._on_streak_toggled)
         top_lay.addWidget(self._streak_chk)
 
@@ -698,28 +683,27 @@ class ResultsPage(QWidget):
         self._place_btn.setToolTip(
             "Click the image to drop a marker · drag to move · right-click or Del to remove")
         self._place_btn.setStyleSheet(
-            f"QPushButton{{background:{_C_CARD}; color:{_C_TEXT}; border:1px solid {_C_BORDER};"
+            f"QPushButton{{background:{C_CARD}; color:{C_TEXT}; border:1px solid {C_BORDER};"
             f" padding:3px 10px; border-radius:3px; font-size:11px;}}"
-            f"QPushButton:checked{{background:{_C_ACCENT}; color:#ffffff; border:1px solid {_C_ACCENT};"
+            f"QPushButton:checked{{background:{C_ACCENT}; color:#ffffff; border:1px solid {C_ACCENT};"
             f" font-weight:700;}}")
         self._place_btn.toggled.connect(self._on_place_toggled)
         top_lay.addWidget(self._place_btn)
 
         self._marker_count_lbl = QLabel("0 markers")
-        self._marker_count_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._marker_count_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         top_lay.addWidget(self._marker_count_lbl)
 
         self._clear_markers_btn = QPushButton("Clear")
         self._clear_markers_btn.setFixedHeight(28)
         self._clear_markers_btn.setToolTip("Remove all markers.")
         self._clear_markers_btn.setStyleSheet(
-            f"background:{_C_CARD}; color:{_C_TEXT2}; border:1px solid {_C_BORDER};"
+            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
             f" padding:3px 10px; border-radius:3px; font-size:11px;")
-        self._clear_markers_btn.clicked.connect(self._clear_markers)
         top_lay.addWidget(self._clear_markers_btn)
 
         self._trail_lbl = QLabel("Trail:")
-        self._trail_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._trail_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         top_lay.addWidget(self._trail_lbl)
 
         self._trail_combo = QComboBox()
@@ -740,7 +724,7 @@ class ResultsPage(QWidget):
 
         vsep2 = QFrame()
         vsep2.setFrameShape(QFrame.Shape.VLine)
-        vsep2.setStyleSheet(f"background:{_C_BORDER}; max-width:1px;")
+        vsep2.setStyleSheet(f"background:{C_BORDER}; max-width:1px;")
         top_lay.addWidget(vsep2)
         # ────────────────────────────────────────────────────
 
@@ -748,7 +732,7 @@ class ResultsPage(QWidget):
 
         # Colormap
         cmap_lbl = QLabel("Colormap:")
-        cmap_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        cmap_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         disp_lay.addWidget(cmap_lbl)
 
         self._cmap_combo = QComboBox()
@@ -764,7 +748,7 @@ class ResultsPage(QWidget):
         disp_lay.addWidget(self._sym_chk)
 
         scale_lbl = QLabel("Scale:")
-        scale_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        scale_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         disp_lay.addWidget(scale_lbl)
         for rb in (self._scale_auto_rb, self._scale_global_rb, self._scale_manual_rb):
             disp_lay.addWidget(rb)
@@ -796,7 +780,7 @@ class ResultsPage(QWidget):
         # raw min/max scale those pixels own the whole colourbar and the actual
         # field flattens to one colour, so the default trims the tails.
         cov_lbl = QLabel("Coverage:")
-        cov_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        cov_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         disp_lay.addWidget(cov_lbl)
 
         self._coverage_combo = QComboBox()
@@ -836,6 +820,7 @@ class ResultsPage(QWidget):
 
         # Canvas
         self._canvas = ImageCanvas()
+        self._clear_markers_btn.clicked.connect(self._canvas.clear_markers)
         self._canvas.set_marker_heads_visible(self._streak_chk.isChecked())
         self._canvas.seed_enabled = False  # Disable seed placement here
         self._canvas.marker_requested.connect(self._on_marker_requested)
@@ -851,8 +836,8 @@ class ResultsPage(QWidget):
         sidebar.setFixedWidth(220)
         sidebar.setObjectName("resultsSidebar")
         sidebar.setStyleSheet(
-            f"QWidget#resultsSidebar{{background:{_C_SURFACE};"
-            f"border-left:1px solid {_C_BORDER};}}"
+            f"QWidget#resultsSidebar{{background:{C_SURFACE};"
+            f"border-left:1px solid {C_BORDER};}}"
         )
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(16, 20, 16, 20)
@@ -863,14 +848,14 @@ class ResultsPage(QWidget):
         stats_head_row.setContentsMargins(0, 0, 0, 0)
         stats_hdr = QLabel("STATISTICS")
         stats_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
+            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
         )
         stats_head_row.addWidget(stats_hdr)
         stats_head_row.addStretch()
         self._stats_unit_lbl = QLabel("")
         self._stats_unit_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._stats_unit_lbl.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:9px; font-style:italic;")
+            f"color:{C_TEXT2}; font-size:9px; font-style:italic;")
         stats_head_row.addWidget(self._stats_unit_lbl)
         sb_lay.addLayout(stats_head_row)
 
@@ -908,13 +893,13 @@ class ResultsPage(QWidget):
             row.setSpacing(3)
             k_lbl = QLabel(stat + ":")
             k_lbl.setStyleSheet(
-                f"color:{_C_TEXT2}; font-size:9px; "
+                f"color:{C_TEXT2}; font-size:9px; "
                 "background:transparent; border:none;")
             k_lbl.setToolTip(tip)
             row.addWidget(k_lbl)
             v_lbl = QLabel("—")
             v_lbl.setStyleSheet(
-                f"color:{_C_TEXT}; font-size:10px; "
+                f"color:{C_TEXT}; font-size:10px; "
                 f"font-family:'Fira Code','Cascadia Code',monospace; "
                 "background:transparent; border:none;"
             )
@@ -935,8 +920,8 @@ class ResultsPage(QWidget):
         self._probe_lbl = QLabel("Hover the image to read a value")
         self._probe_lbl.setWordWrap(True)
         self._probe_lbl.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:10px; background:{_C_CARD};"
-            f" border:1px solid {_C_BORDER}; border-radius:3px; padding:6px;"
+            f"color:{C_TEXT2}; font-size:10px; background:{C_CARD};"
+            f" border:1px solid {C_BORDER}; border-radius:3px; padding:6px;"
             f" font-family:'Fira Code','Cascadia Code',monospace;")
         sb_lay.addWidget(self._probe_lbl)
 
@@ -947,14 +932,14 @@ class ResultsPage(QWidget):
         cb_head_row.setContentsMargins(0, 0, 0, 0)
         cb_hdr = QLabel("COLORBAR")
         cb_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
+            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
         )
         cb_head_row.addWidget(cb_hdr)
         cb_head_row.addStretch()
         self._colorbar_unit_lbl = QLabel("")
         self._colorbar_unit_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._colorbar_unit_lbl.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:9px; font-style:italic;")
+            f"color:{C_TEXT2}; font-size:9px; font-style:italic;")
         cb_head_row.addWidget(self._colorbar_unit_lbl)
         sb_lay.addLayout(cb_head_row)
         self._colorbar = ResultColorBar()
@@ -965,7 +950,7 @@ class ResultsPage(QWidget):
         # Export
         exp_hdr = QLabel("EXPORT OPTIONS")
         exp_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
+            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
         )
         sb_lay.addWidget(exp_hdr)
 
@@ -990,31 +975,31 @@ class ResultsPage(QWidget):
 
         mk_hdr = QLabel("TRAJECTORY MARKERS")
         mk_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:10px; font-weight:800; letter-spacing:1px;")
+            f"color:{C_TEXT3}; font-size:10px; font-weight:800; letter-spacing:1px;")
         mp_lay.addWidget(mk_hdr)
 
         self._marker_hint = QLabel(
             "Enable <b>Place markers</b> and click the image to add a point to track.")
         self._marker_hint.setWordWrap(True)
         self._marker_hint.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:10px; background:{_C_CARD};"
-            f" border:1px dashed {_C_BORDER}; border-radius:3px; padding:7px;")
+            f"color:{C_TEXT2}; font-size:10px; background:{C_CARD};"
+            f" border:1px dashed {C_BORDER}; border-radius:3px; padding:7px;")
         mp_lay.addWidget(self._marker_hint)
 
         self._marker_list = QListWidget()
         self._marker_list.setFixedHeight(132)
         self._marker_list.setStyleSheet(
-            f"QListWidget{{background:{_C_CARD}; border:1px solid {_C_BORDER};"
+            f"QListWidget{{background:{C_CARD}; border:1px solid {C_BORDER};"
             f" border-radius:3px; font-size:10px; padding:2px;}}"
             f"QListWidget::item{{padding:3px 2px;}}"
-            f"QListWidget::item:selected{{background:{_C_RAISED}; border-left:2px solid {_C_ACCENT};}}")
+            f"QListWidget::item:selected{{background:{C_RAISED}; border-left:2px solid {C_ACCENT};}}")
         self._marker_list.currentRowChanged.connect(self._canvas.select_marker)
         mp_lay.addWidget(self._marker_list)
 
         self._del_marker_btn = QPushButton("Remove selected")
         self._del_marker_btn.setFixedHeight(26)
         self._del_marker_btn.setStyleSheet(
-            f"background:{_C_CARD}; color:{_C_TEXT2}; border:1px solid {_C_BORDER};"
+            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
             f" border-radius:3px; font-size:10px;")
         self._del_marker_btn.clicked.connect(
             lambda: self._canvas.remove_marker(self._canvas.selected_marker))
@@ -1027,7 +1012,7 @@ class ResultsPage(QWidget):
             "One row per frame per marker, with position and every\n"
             "field sampled at that point.")
         self._marker_csv_btn.setStyleSheet(
-            f"background:{_C_CARD}; color:{_C_TEXT2}; border:1px solid {_C_BORDER};"
+            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
             f" border-radius:3px; font-size:10px;")
         self._marker_csv_btn.clicked.connect(self._export_marker_timeseries)
         mp_lay.addWidget(self._marker_csv_btn)
@@ -1038,7 +1023,7 @@ class ResultsPage(QWidget):
             "Plot position, velocity, strain or strain rate against time.\n"
             "Only checked streaklines and the chosen field family are computed.")
         self._marker_plot_btn.setStyleSheet(
-            f"background:{_C_ACCENT}; color:#ffffff; border:none;"
+            f"background:{C_ACCENT}; color:#ffffff; border:none;"
             f" border-radius:3px; font-size:10px; font-weight:700;")
         self._marker_plot_btn.clicked.connect(self._show_marker_history)
         mp_lay.addWidget(self._marker_plot_btn)
@@ -1048,7 +1033,7 @@ class ResultsPage(QWidget):
         # ── Smoothed frame-pair sequence ────────────────────────────
         pair_hdr = QLabel("TEMPORAL SEQUENCE")
         pair_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
+            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
         sb_lay.addWidget(pair_hdr)
 
         self._pair_btn = QPushButton("Create temporal sequence…")
@@ -1063,14 +1048,14 @@ class ResultsPage(QWidget):
         self._pair_banner = QLabel("")
         self._pair_banner.setWordWrap(True)
         self._pair_banner.setStyleSheet(
-            f"color:{_C_SUCCESS}; font-size:10px; background:{_C_CARD};"
-            f" border:1px solid {_C_SUCCESS}; border-radius:3px; padding:6px;")
+            f"color:{C_SUCCESS}; font-size:10px; background:{C_CARD};"
+            f" border:1px solid {C_SUCCESS}; border-radius:3px; padding:6px;")
         self._pair_banner.setVisible(False)
 
         self._pair_exit_btn = QPushButton("← Back to single frames")
         self._pair_exit_btn.setFixedHeight(26)
         self._pair_exit_btn.setStyleSheet(
-            f"background:{_C_CARD}; color:{_C_TEXT2}; border:1px solid {_C_BORDER};"
+            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
             f" border-radius:3px; font-size:10px;")
         self._pair_exit_btn.clicked.connect(self._clear_pair_average)
         self._pair_exit_btn.setVisible(False)
@@ -1079,7 +1064,7 @@ class ResultsPage(QWidget):
         self._pair_clear_btn = QPushButton("Clear saved temporal data")
         self._pair_clear_btn.setFixedHeight(26)
         self._pair_clear_btn.setStyleSheet(
-            f"background:{_C_CARD}; color:{_C_WARN}; border:1px solid {_C_WARN};"
+            f"background:{C_CARD}; color:{C_WARNING}; border:1px solid {C_WARNING};"
             f" border-radius:3px; font-size:10px;")
         self._pair_clear_btn.setToolTip(
             "Discard the temporal cache and pair list. This cannot be undone.\n"
@@ -1097,8 +1082,8 @@ class ResultsPage(QWidget):
         self._export_progress.setFixedHeight(24)
         self._export_progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._export_progress.setStyleSheet(
-            f"QProgressBar {{ background: {_C_CARD}; border: 1px solid {_C_BORDER}; border-radius:3px; color: {_C_TEXT}; }}"
-            f"QProgressBar::chunk {{ background: {_C_ACCENT}; border-radius: 3px; }}"
+            f"QProgressBar {{ background: {C_CARD}; border: 1px solid {C_BORDER}; border-radius:3px; color: {C_TEXT}; }}"
+            f"QProgressBar::chunk {{ background: {C_ACCENT}; border-radius: 3px; }}"
         )
         self._export_progress.hide()
         sb_lay.addWidget(self._export_progress)
@@ -1112,8 +1097,8 @@ class ResultsPage(QWidget):
         bottom.setFixedHeight(62)
         bottom.setObjectName("resultsTransport")
         bottom.setStyleSheet(
-            f"QWidget#resultsTransport{{background:{_C_SURFACE};"
-            f"border-top:1px solid {_C_BORDER};}}"
+            f"QWidget#resultsTransport{{background:{C_SURFACE};"
+            f"border-top:1px solid {C_BORDER};}}"
         )
         bot_lay = QHBoxLayout(bottom)
         bot_lay.setContentsMargins(16, 0, 16, 0)
@@ -1142,20 +1127,20 @@ class ResultsPage(QWidget):
 
         self._frame_lbl = QLabel("Frame — / —")
         self._frame_lbl.setStyleSheet(
-            f"color:{_C_TEXT2}; font-size:11px; "
+            f"color:{C_TEXT2}; font-size:11px; "
             f"font-family:'Fira Code','Cascadia Code',monospace; min-width:90px;"
         )
         bot_lay.addWidget(self._frame_lbl)
 
-        self._play_btn = QPushButton("▶  Play")
+        self._play_btn = QPushButton("Play")
         self._play_btn.setCheckable(True)
-        self._play_btn.setFixedWidth(76)
+        self._play_btn.setMinimumWidth(76)
         self._play_btn.setFixedHeight(30)
-        self._play_btn.clicked.connect(self._toggle_play)
+        self._play_btn.toggled.connect(self._toggle_play)
         bot_lay.addWidget(self._play_btn)
 
         fps_lbl = QLabel("FPS:")
-        fps_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        fps_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         bot_lay.addWidget(fps_lbl)
 
         self._fps_spin = QSpinBox()
@@ -1176,12 +1161,12 @@ class ResultsPage(QWidget):
         bot_lay.addSpacing(16)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet(f"background:{_C_BORDER}; max-width:1px;")
+        sep.setStyleSheet(f"background:{C_BORDER}; max-width:1px;")
         bot_lay.addWidget(sep)
         bot_lay.addSpacing(16)
 
         scale_lbl = QLabel("1 px =")
-        scale_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        scale_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         scale_lbl.setToolTip(
             "Physical size of one pixel. Displacement and velocity are then\n"
             "reported in real units. Strain and strain rate are ratios and\n"
@@ -1314,9 +1299,6 @@ class ResultsPage(QWidget):
         # Marker edits only affect the trajectory layer. In particular, avoid
         # rerunning the (potentially lazy HDF5-backed) field overlay pipeline.
         self._render_trajectories(self._frame)
-
-    def _clear_markers(self) -> None:
-        self._canvas.clear_markers()
 
     def _on_marker_selected(self, i: int) -> None:
         if 0 <= i < self._marker_list.count() and self._marker_list.currentRow() != i:
@@ -1927,7 +1909,7 @@ class ResultsPage(QWidget):
         skewed = (np.isfinite(iqr) and iqr > 0 and
                   abs(summary["mean"] - summary["median"]) > 0.5 * iqr)
         self._stat_labels["Mean"].setStyleSheet(
-            f"color:{_C_WARN if skewed else _C_TEXT}; font-size:10px; "
+            f"color:{C_WARNING if skewed else C_TEXT}; font-size:10px; "
             f"font-family:'Fira Code','Cascadia Code',monospace; "
             "background:transparent; border:none;")
         self._stat_labels["Mean"].setToolTip(
@@ -2010,21 +1992,9 @@ class ResultsPage(QWidget):
         # Render the most recent position after a very short coalescing window.
         self._scrub_timer.start()
 
-    def _render_scrubbed_frame(self) -> None:
-        if self._pair_mode:
-            self._show_pair_average()
-        else:
-            self._show_frame(self._frame)
-
-    def _sync_field_buttons(self) -> None:
-        self._field_selector.set_field(self._field, emit=False)
-
-    def _select_category(self, name: str) -> None:
-        self._field_selector.select_category(name)
-
     def _select_field(self, key: str) -> None:
         self._field = key
-        self._sync_field_buttons()
+        self._field_selector.set_field(key, emit=False)
         self._refresh_overlay()
 
     def _refresh_overlay(self, *_) -> None:
@@ -2115,7 +2085,6 @@ class ResultsPage(QWidget):
         """Display single frames while retaining temporal data and workers."""
         if self._play_btn.isChecked():
             self._play_btn.setChecked(False)
-            self._toggle_play(False)
         self._pair_frame_before_single = self._frame
         endpoint = (self._pair_list[self._frame][1]
                     if self._pair_list and 0 <= self._frame < len(self._pair_list)
@@ -2267,6 +2236,10 @@ class ResultsPage(QWidget):
         self._sync_pair_ui()
 
     def _pair_use_gpu(self) -> bool:
+        from strainx import CPU_ONLY
+
+        if CPU_ONLY:
+            return False
         analysis = self._wizard.analysis
         if not (getattr(analysis, "prefer_gpu", False) and
                 getattr(analysis, "last_backend", "cpu") == "gpu" and
@@ -2276,6 +2249,10 @@ class ResultsPage(QWidget):
         return native_cuda_available()
 
     def _pair_backend_text(self) -> str:
+        from strainx import CPU_ONLY
+
+        if CPU_ONLY:
+            return "multithreaded CPU"
         if self._pair_use_gpu():
             return "native C++/CUDA spatial derivatives"
         if not bool(getattr(self._wizard.analysis, "prefer_gpu", False)):
@@ -2445,7 +2422,6 @@ class ResultsPage(QWidget):
                 self._canvas.set_result_overlay_rgba(None)
                 if self._play_btn.isChecked():
                     self._play_btn.setChecked(False)
-                    self._toggle_play(False)
             if self._pair_store is not None:
                 self._export_progress.setFormat("Temporal preprocessing failed")
             self._pump_pair_workers()
@@ -2561,19 +2537,7 @@ class ResultsPage(QWidget):
         self._slider.setValue(min(self._slider.maximum(), self._slider.value() + 1))
 
     def _advance(self) -> None:
-        """Show the next frame, then schedule the one after it.
-
-        Self-rescheduling rather than a repeating timer. A repeating timer keeps
-        firing whether or not the previous frame finished drawing, so any frame
-        that overruns the interval -- a large image, a cold cache, a busy
-        machine -- leaves queued timeouts behind it. Those accumulate, the event
-        loop never drains, and the window stops responding to the Stop button
-        that would end it.
-        //
-        Measuring the render and deducting it from the next delay keeps the
-        requested rate when frames are quick, and degrades to "as fast as this
-        machine can draw" when they are not, instead of building a backlog.
-        """
+        """Render one playback frame and deduct its render time from the next delay."""
         if not self._play_btn.isChecked():
             return
 
@@ -2587,7 +2551,7 @@ class ResultsPage(QWidget):
         # cannot be skipped by the next timer tick repeatedly restarting the
         # scrub timer. The elapsed render time is deducted below.
         self._scrub_timer.stop()
-        self._render_scrubbed_frame()
+        self._refresh_overlay()
 
         # An uncached pair is now running on a worker. Do not queue timer ticks
         # while it is pending; _on_pair_ready resumes playback after rendering
@@ -2604,14 +2568,17 @@ class ResultsPage(QWidget):
 
     def _toggle_play(self, checked: bool) -> None:
         if checked:
-            self._play_btn.setText("⏹  Stop")
+            self._play_btn.setText("Pause")
+            if self._slider.value() >= self._slider.maximum():
+                self._advance()
+                return
             if self._pair_mode and self._pair_result_at(self._frame) is None:
                 self._show_pair_average()
             else:
                 self._play_timer.start(
                     int(1000.0 / max(1, self._fps_spin.value())))
         else:
-            self._play_btn.setText("▶  Play")
+            self._play_btn.setText("Play")
             self._play_timer.stop()
 
     # ------------------------------------------------------------------
@@ -2802,8 +2769,8 @@ class ResultsPage(QWidget):
         self._export_progress.setValue(0)
         self._export_progress.setFormat("Exporting HDF5…  %p%")
         self._export_progress.setStyleSheet(
-            f"QProgressBar {{ background: {_C_CARD}; border: 1px solid {_C_BORDER}; border-radius:3px; color: {_C_TEXT}; }}"
-            f"QProgressBar::chunk {{ background: {_C_ACCENT}; border-radius: 3px; }}"
+            f"QProgressBar {{ background: {C_CARD}; border: 1px solid {C_BORDER}; border-radius:3px; color: {C_TEXT}; }}"
+            f"QProgressBar::chunk {{ background: {C_ACCENT}; border-radius: 3px; }}"
         )
 
         temporal_results = self._pair_store if self._pair_mode else None
@@ -2820,12 +2787,9 @@ class ResultsPage(QWidget):
             self._pair_generation if temporal_results is not None else None)
         if self._hdf_store_generation is not None:
             self._pair_retained_generations.add(self._hdf_store_generation)
-        self._export_worker.progress_export.connect(self._on_export_progress)
+        self._export_worker.progress_export.connect(self._export_progress.setValue)
         self._export_worker.finished_export.connect(self._on_export_finished)
         self._export_worker.start()
-
-    def _on_export_progress(self, val):
-        self._export_progress.setValue(val)
 
     def _on_export_finished(self, success, result_str):
         generation = getattr(self, "_hdf_store_generation", None)
@@ -2837,27 +2801,24 @@ class ResultsPage(QWidget):
             self._export_progress.setValue(100)
             self._export_progress.setFormat("Export complete")
             self._export_progress.setStyleSheet(
-                f"QProgressBar {{ background: {_C_CARD}; border: 1px solid {_C_BORDER}; border-radius:3px; color: {_C_TEXT}; }}"
-                f"QProgressBar::chunk {{ background: {_C_SUCCESS}; border-radius: 3px; }}"
+                f"QProgressBar {{ background: {C_CARD}; border: 1px solid {C_BORDER}; border-radius:3px; color: {C_TEXT}; }}"
+                f"QProgressBar::chunk {{ background: {C_SUCCESS}; border-radius: 3px; }}"
             )
         else:
             self._export_progress.setFormat("Export failed")
             self._export_progress.setStyleSheet(
-                f"QProgressBar {{ background: {_C_CARD}; border: 1px solid {_C_BORDER}; border-radius:3px; color: red; }}"
-                f"QProgressBar::chunk {{ background: {_C_CARD}; }}"
+                f"QProgressBar {{ background: {C_CARD}; border: 1px solid {C_BORDER}; border-radius:3px; color: red; }}"
+                f"QProgressBar::chunk {{ background: {C_CARD}; }}"
             )
             QMessageBox.warning(self, "Export Error", result_str)
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    def _apply_tab_style(self) -> None:
-        self._sync_field_buttons()
-
     def _sep(self) -> QFrame:
         f = QFrame()
         f.setFrameShape(QFrame.Shape.HLine)
-        f.setStyleSheet(f"background:{_C_BORDER}; max-height:1px;")
+        f.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
         return f
 
     def _nav_btn(self, icon: str, slot) -> QToolButton:
@@ -2866,8 +2827,8 @@ class ResultsPage(QWidget):
         btn.setFixedSize(30, 30)
         btn.clicked.connect(slot)
         btn.setStyleSheet(
-            f"QToolButton {{ background:{_C_CARD}; color:{_C_TEXT2}; "
-            f"border:1px solid {_C_BORDER}; border-radius:3px; font-size:13px; }} "
-            f"QToolButton:hover {{ background:{_C_BORDER}; color:{_C_TEXT}; }}"
+            f"QToolButton {{ background:{C_CARD}; color:{C_TEXT2}; "
+            f"border:1px solid {C_BORDER}; border-radius:3px; font-size:13px; }} "
+            f"QToolButton:hover {{ background:{C_BORDER}; color:{C_TEXT}; }}"
         )
         return btn

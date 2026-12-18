@@ -19,15 +19,7 @@ from PyQt6.QtWidgets import (
 from strainx.ui.render import PanelSpec, RangeSpec, BACKGROUND_CHOICES
 from strainx.ui.video_export import ExportSpec, CODECS
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
 from strainx.ui.theme import C_BORDER, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
-
-_C_BORDER = C_BORDER
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
 
 
 if TYPE_CHECKING:
@@ -60,7 +52,7 @@ class _PanelEditor(QWidget):
         lay.setColumnStretch(3, 1)
 
         title = QLabel(f"Panel {index + 1}")
-        title.setStyleSheet(f"color:{_C_TEXT}; font-weight:600; font-size:12px;")
+        title.setStyleSheet(f"color:{C_TEXT}; font-weight:600; font-size:12px;")
         lay.addWidget(title, 0, 0, 1, 2)
         self.label = QCheckBox("Label")
         self.label.setChecked(True)
@@ -120,7 +112,7 @@ class _PanelEditor(QWidget):
         # --- colour mapping -------------------------------------------------
         self.colour_hdr = QLabel("COLOUR")
         self.colour_hdr.setStyleSheet(
-            f"color:{_C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
+            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
         lay.addWidget(self.colour_hdr, 4, 0, 1, 4)
 
         self.lbl_field = QLabel("Field")
@@ -168,8 +160,8 @@ class _PanelEditor(QWidget):
         lay.addWidget(self.colorbar, 7, 2, 1, 2)
 
         self.setStyleSheet(
-            f"QWidget {{ background:{_C_SURFACE}; }} "
-            f"QLabel {{ background:transparent; color:{_C_TEXT2}; font-size:11px; }}")
+            f"QWidget {{ background:{C_SURFACE}; }} "
+            f"QLabel {{ background:transparent; color:{C_TEXT2}; font-size:11px; }}")
         self._update_colour_swatch()
         self._sync_enabled()
 
@@ -179,8 +171,8 @@ class _PanelEditor(QWidget):
         fg = "#000" if (r * 299 + g * 587 + b * 114) / 1000 > 128 else "#fff"
         self.colour_btn.setStyleSheet(
             f"QPushButton {{ background:rgb({r},{g},{b}); color:{fg}; "
-            f"border:1px solid {_C_BORDER}; border-radius:3px; padding:4px 8px; }} "
-            f"QPushButton:disabled {{ background:{_C_SURFACE}; color:{_C_DISABLED}; }}")
+            f"border:1px solid {C_BORDER}; border-radius:3px; padding:4px 8px; }} "
+            f"QPushButton:disabled {{ background:{C_SURFACE}; color:{_C_DISABLED}; }}")
 
     def _pick_colour(self):
         from PyQt6.QtGui import QColor
@@ -330,7 +322,7 @@ class VideoExportDialog(QDialog):
 
         self._hint = QLabel("")
         self._hint.setWordWrap(True)
-        self._hint.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._hint.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         root.addWidget(self._hint)
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
@@ -396,7 +388,7 @@ class VideoExportDialog(QDialog):
             self._editors.append(e)
             self._panel_lay.addWidget(e)
             sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-            sep.setStyleSheet(f"background:{_C_BORDER}; max-height:1px;")
+            sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
             self._panel_lay.addWidget(sep)
         self._update_hint()
         self._sync_sequence_range()

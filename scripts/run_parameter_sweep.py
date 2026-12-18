@@ -21,7 +21,7 @@ import cv2
 import h5py
 import numpy as np
 
-from strainx.core.analysis import DICAnalysis, DynamicROI, _load_image
+from strainx.core.analysis import DICAnalysis, _load_image
 from strainx.core.compact_field import CompactField, CompactMask
 from strainx.core.parametric import (
     ParametricCase, ParametricSweep, build_derived_cache,
@@ -47,26 +47,26 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def fixed_dynamic_roi(handle: h5py.File, reference: np.ndarray) -> np.ndarray:
-    """Recreate the saved frame-zero Dynamic ROI and contour-fill it once."""
-    static = handle["roi_mask"][:].astype(bool)
-    include = (handle["dynamic_include_mask"][:].astype(bool)
-               if "dynamic_include_mask" in handle else None)
-    exclude = (handle["dynamic_exclude_mask"][:].astype(bool)
-               if "dynamic_exclude_mask" in handle else None)
-    threshold = float(handle.attrs.get("dynamic_roi_threshold", np.nan))
-    roi = DynamicROI(
-        _text(handle.attrs.get("dynamic_roi", "None")),
-        keep_min_area_frac=float(handle.attrs.get(
-            "dynamic_roi_min_area_frac", 0.02)),
-        threshold=(threshold if np.isfinite(threshold) else None),
-        include_mask=include, exclude_mask=exclude, roi_mask=static,
-        fill_holes=True, hysteresis=0.0)
-    roi.calibrate(reference)
-    dynamic = roi.mask(reference, reference_frame=True)
-    if dynamic is None:
-        dynamic = static
+def source_roi(handle: h5py.File, reference: np.ndarray | None) -> np.ndarray:
+    """Resolve current and older sessions through the analysis layer stack."""
+    if "fixed_dynamic_roi" in handle:
+        return handle["fixed_dynamic_roi"][:].astype(bool)
+    session = DICAnalysis()
+    session.ref_path = _text(handle.attrs.get("reference_image", ""))
+    session._ref_image = reference if reference is not None else _load_image(session.ref_path)
+    keys = sorted(k for k in handle if k.startswith("frame_"))
+    session.def_paths = [_text(handle[k].attrs["image_path"]) for k in keys]
+    session.strain_start_frame = int(np.clip(handle.attrs.get("strain_start_frame", 0), 0, len(keys)))
+    session.restore_roi_setup(handle)
+    return session.reference_analysis_mask()
 
+
+def fixed_dynamic_roi(handle: h5py.File, reference: np.ndarray | None) -> np.ndarray:
+    """Only pre-review sweep descriptors require external contour filling."""
+    dynamic = source_roi(handle, reference)
+    if "fixed_dynamic_roi" in handle or "dynamic_roi_selection" in handle.attrs:
+        return dynamic
+    static = handle["roi_mask"][:].astype(bool)
     binary = np.asarray(dynamic, dtype=np.uint8)
     contours, _ = cv2.findContours(
         binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -80,7 +80,9 @@ def load_source(path: Path, max_frames: int | None = None):
         reference_path = _text(source.attrs["reference_image"])
         reference = _load_image(reference_path)
         static_roi = source["roi_mask"][:].astype(bool)
-        roi = fixed_dynamic_roi(source, reference)
+        from strainx.core.roi_timeline import MaskTimeline
+        masks = MaskTimeline.load(source, static_roi)
+        roi = static_roi if masks is not None else fixed_dynamic_roi(source, reference)
         frame_keys = sorted(k for k in source if k.startswith("frame_"))
         if max_frames is not None:
             frame_keys = frame_keys[:max_frames]
@@ -97,6 +99,14 @@ def load_source(path: Path, max_frames: int | None = None):
                if not os.path.isfile(item)]
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} source frame(s): {missing[0]}")
+    roi_hash = _sha256(roi)
+    if masks is not None:
+        masks.areas = masks.areas[:len(deformed)+1]
+        attrs["approved_masks"] = masks
+        digest = hashlib.sha256((roi_hash + str(masks.support)).encode())
+        for i in range(len(masks.areas)):
+            digest.update(masks.packed(i))
+        roi_hash = digest.hexdigest()
     signature = {
         "path": str(path.resolve()),
         "size": path.stat().st_size,
@@ -105,7 +115,7 @@ def load_source(path: Path, max_frames: int | None = None):
         "reference_image": reference_path,
         "reference_sha256": _sha256(reference),
         "static_roi_sha256": _sha256(static_roi),
-        "roi_sha256": _sha256(roi),
+        "roi_sha256": roi_hash,
     }
     return reference, deformed, roi, origin, attrs, signature
 
@@ -120,6 +130,7 @@ def make_analysis(reference_path: str, reference: np.ndarray,
     analysis._ref_image = reference
     analysis.def_paths = list(deformed)
     analysis._roi_mask = roi
+    analysis.approved_masks = attrs.get("approved_masks")
     analysis._strain_origin_mask = origin
     analysis.strain_start_frame = int(attrs.get("strain_start_frame", 0))
     analysis.fps = float(attrs.get("fps", 1.0))
@@ -358,7 +369,7 @@ def _parse_inclusive_range(spec: str) -> tuple[int, ...]:
     return tuple(range(start, stop + 1, step))
 
 
-def main() -> int:
+def main(*, cpu_only: bool = False) -> int:
     args = parse_args()
     radii = _parse_inclusive_range(args.radii)
     # Descending spacing order gives cheap/sparse checkpoints first while the
@@ -377,7 +388,9 @@ def main() -> int:
         parser = argparse.ArgumentParser()
         parser.error("Temporal spans cannot exceed the source frame count.")
 
-    if args.backend == "auto":
+    if cpu_only or "approved_masks" in attrs:
+        backend = "cpu"
+    elif args.backend == "auto":
         from strainx.core.cuda_native import native_cuda_available
         backend = "gpu" if native_cuda_available(refresh=True) else "cpu"
     else:

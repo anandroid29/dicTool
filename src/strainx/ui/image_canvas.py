@@ -35,6 +35,8 @@ class ROITool(Enum):
     RECTANGLE = auto()
     CIRCLE    = auto()
     ERASE     = auto()
+    EDIT_MASK = auto()
+    BRUSH = auto()
 
 
 POLYGON_SNAP_RADIUS_PX: int = 12
@@ -55,6 +57,9 @@ def _mask_border(mask: np.ndarray) -> np.ndarray:
             src[1:-1, :-2] & src[1:-1, 2:]
         )
     return src & ~interior
+
+
+OUTSIDE_ROI_COLOR = QColor(47, 129, 247, 105)
 
 
 def _indexed_pixmap(indices: np.ndarray, colors: list[QColor]) -> QPixmap:
@@ -82,6 +87,7 @@ def marker_color(i: int) -> QColor:
 
 
 TOOL_TOOLTIPS: dict = {
+    ROITool.EDIT_MASK: "Drag a connected region to move it. Drag its handles to resize.",
     ROITool.NONE:
         "Navigate / Edit — Pan: middle-drag · Zoom: scroll · Seed: right-click\n"
         "Click an existing ROI to edit it",
@@ -96,6 +102,7 @@ TOOL_TOOLTIPS: dict = {
         "Rectangle ROI — Click and drag to draw · Release commits",
     ROITool.CIRCLE:
         "Circle ROI — Click centre, drag to radius · Release commits",
+    ROITool.BRUSH: "Paint the active mask. Use [ and ] to resize the brush.",
     ROITool.ERASE:
         "Erase ROI — Paint to remove mask · [ / ] to resize brush",
 }
@@ -209,6 +216,8 @@ class _RectEdit:
 class ImageCanvas(QWidget):
     roi_changed  = pyqtSignal(object)
     shape_drawing_changed = pyqtSignal(bool)
+    pixel_picked = pyqtSignal(int, int)
+    picking_pixel = False
     seed_placed  = pyqtSignal(int, int)
     cursor_moved = pyqtSignal(int, int, float)
     view_changed = pyqtSignal(float, float, float)
@@ -232,29 +241,19 @@ class ImageCanvas(QWidget):
         self.setMinimumSize(300, 200)
         self.setMouseTracking(True)
 
-        # ── MEMORY SAFETY: Instance-bound NumPy & QImage variables ──
         self._image_arr: Optional[np.ndarray] = None
-        self._image_u8: Optional[np.ndarray] = None
-        self._image_qimg: Optional[QImage] = None
         self._image_px: Optional[QPixmap] = None
-
-        self._result_arr: Optional[np.ndarray] = None
-        self._result_rgba: Optional[np.ndarray] = None
-        self._result_qimg: Optional[QImage] = None
         self._result_px: Optional[QPixmap] = None
 
         self._roi_mask: Optional[np.ndarray] = None
-        self._roi_rgba: Optional[np.ndarray] = None
-        self._roi_qimg: Optional[QImage] = None
         self._roi_px: Optional[QPixmap] = None
         self._roi_fill_color = QColor(self._ROI_FILL_COLOR)
         self._roi_border_color = QColor(self._ROI_BORDER_COLOR)
         # Optional blue underlay and hard drawing constraint. The ROI page uses
         # both while the amber strain-origin line is being edited.
         self._context_mask: Optional[np.ndarray] = None
-        self._context_rgba: Optional[np.ndarray] = None
-        self._context_qimg: Optional[QImage] = None
-        self._context_px: Optional[QPixmap] = None
+        self._drawing_clip = None
+        self._clip_drawing = True
         self._constraint_mask: Optional[np.ndarray] = None
 
         # ── Undo history for the selection tools ──
@@ -269,8 +268,6 @@ class ImageCanvas(QWidget):
         self._seed_xy: Optional[Tuple[int, int]] = None
         self._subset_radius: Optional[int] = None
         self.seed_enabled: bool = True
-        self._streaklines: list[list[tuple[float, float]]] | None = None
-        self._streak_path: Optional[QPainterPath] = None
         self._streak_paths: list[tuple[QPainterPath, QColor, bool]] = []
         self.streakline_thickness: float = 1.8
 
@@ -295,8 +292,7 @@ class ImageCanvas(QWidget):
         self._zoom: float = 1.0
         self._pan_x: float = 0.0
         self._pan_y: float = 0.0
-        self._linked_view = False
-        self._view_feedback = False
+        self._linked_view_state: Optional[tuple[float, float, float]] = None
         self.probe_annotation: Optional[str] = None
         self.probe_position: Optional[Tuple[int, int]] = None
         self.probe_corner_readout: bool = False
@@ -315,12 +311,12 @@ class ImageCanvas(QWidget):
         self._circ_centre: Optional[QPointF] = None
         self._circ_radius: float = 0.0
         self._mouse_img: Optional[QPointF] = None
-        self._mouse_widget: Optional[QPointF] = None
         self._erase_pts: List[QPointF] = []
         self._erase_radius: int = 20
 
         self._poly_edit: Optional[_PolyEdit] = None
         self._rect_edit: Optional[_RectEdit] = None
+        self._component = None
 
         # Use fast pixmap scaling during continuous pointer interaction, then
         # restore smooth rendering once the pointer settles. Scaling a large
@@ -357,12 +353,9 @@ class ImageCanvas(QWidget):
             image_u8.data, W, H, image_u8.strides[0],
             QImage.Format.Format_Grayscale8)
         self._image_px = QPixmap.fromImage(image_qimg)
-        # QPixmap owns a converted copy. Retaining the NumPy/QImage staging
-        # pair doubled the display allocation for every hidden wizard page.
-        self._image_u8 = None
-        self._image_qimg = None
 
         if not keep_view:
+            self._drawing_clip = None
             self.clear_result_overlay()
             self.clear_roi()
             self.set_context_mask(None)
@@ -372,6 +365,14 @@ class ImageCanvas(QWidget):
         self._rebuild_roi_pixmap()
 
         self.update()
+
+    def set_rgb_background(self, rgb: np.ndarray) -> None:
+        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+        h, w = rgb.shape[:2]
+        image = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888)
+        self._image_px = QPixmap.fromImage(image)
+        self.update()
+
     def set_result_overlay_rgba(self, rgba) -> None:
         if rgba is None:
             self.clear_result_overlay(); return
@@ -382,8 +383,6 @@ class ImageCanvas(QWidget):
             result_rgba.data, W, H, result_rgba.strides[0],
             QImage.Format.Format_RGBA8888)
         self._result_px = QPixmap.fromImage(result_qimg)
-        self._result_rgba = None
-        self._result_qimg = None
         self.update()
 
     def set_result_overlay_indexed(
@@ -393,17 +392,12 @@ class ImageCanvas(QWidget):
             self.clear_result_overlay()
             return
         self._result_px = _indexed_pixmap(indices, colors)
-        self._result_rgba = None
-        self._result_qimg = None
         self.update()
 
     def _rebuild_roi_pixmap(self) -> None:
         if (self._image_arr is None or
                 (self._roi_mask is None and self._context_mask is None)):
             self._roi_px = None
-            self._context_px = None
-            self._roi_rgba = None
-            self._roi_qimg = None
             return
 
         H, W = self._image_arr.shape
@@ -422,21 +416,10 @@ class ImageCanvas(QWidget):
             indices[self._roi_mask] = 3
             indices[_mask_border(self._roi_mask)] = 4
 
-        # Context and active ROI share one categorical pixmap. The previous two
-        # independent RGBA layers cost eight bytes per source pixel in Qt alone.
         self._roi_px = _indexed_pixmap(indices, colors)
-        self._context_px = self._roi_px if self._context_mask is not None else None
-        self._roi_rgba = None
-        self._roi_qimg = None
-        self._context_rgba = None
-        self._context_qimg = None
-
-    def _rebuild_context_pixmap(self) -> None:
-        # Context is composited into the same indexed pixmap as the active ROI.
-        self._rebuild_roi_pixmap()
 
     def clear_result_overlay(self) -> None:
-        self._result_arr = None; self._result_rgba = None; self._result_qimg = None; self._result_px = None
+        self._result_px = None
         self.update()
 
     def clear_roi(self) -> None:
@@ -444,10 +427,8 @@ class ImageCanvas(QWidget):
         # by accident, so it is undoable like everything else.
         if self._roi_mask is not None or self._seed_xy is not None:
             self.push_undo_state()
-        self._roi_mask = None;
-        self._roi_rgba = None;
-        self._roi_qimg = None;
-        self._poly_pts = [];
+        self._roi_mask = None
+        self._poly_pts = []
         self.shape_drawing_changed.emit(False)
         self._rect_start = None
         self._committed_poly = None;
@@ -461,19 +442,9 @@ class ImageCanvas(QWidget):
     def release_display_buffers(self) -> None:
         """Drop recreatable full-resolution canvas state on a hidden page."""
         self._image_arr = None
-        self._image_u8 = None
-        self._image_qimg = None
         self._image_px = None
-        self._result_arr = None
-        self._result_rgba = None
-        self._result_qimg = None
         self._result_px = None
-        self._roi_rgba = None
-        self._roi_qimg = None
         self._roi_px = None
-        self._context_rgba = None
-        self._context_qimg = None
-        self._context_px = None
         self._roi_mask = None
         self._context_mask = None
         self._constraint_mask = None
@@ -494,7 +465,17 @@ class ImageCanvas(QWidget):
         self._committed_rect = None
         self._poly_edit = None
         self._rect_edit = None
+        self._component = None
         self._rebuild_roi_pixmap(); self.update()
+
+    def set_drawing_clip(self, mask):
+        """Limit the drawing display without changing the stored mask or geometry."""
+        from PyQt6.QtGui import QRegion
+        self._drawing_clip = None
+        if mask is not None and not mask.all():
+            px = _indexed_pixmap(mask, [QColor(0, 0, 0, 0), QColor("white")])
+            self._drawing_clip = QRegion(px.mask())
+        self.update()
 
     def set_context_mask(self, mask: Optional[np.ndarray]) -> None:
         """Show a non-editable blue ROI beneath the active mask."""
@@ -505,7 +486,7 @@ class ImageCanvas(QWidget):
         # both added two more full-resolution arrays on the strain ROI screen.
         self._context_mask = (None if mask is None else
                               np.asarray(mask, dtype=bool))
-        self._rebuild_context_pixmap()
+        self._rebuild_roi_pixmap()
         self.update()
 
     def set_draw_constraint(self, mask: Optional[np.ndarray]) -> None:
@@ -527,7 +508,8 @@ class ImageCanvas(QWidget):
         self._rebuild_roi_pixmap()
         self.update()
 
-    def set_roi_colors(self, fill: QColor, border: QColor) -> None:
+    def set_roi_colors(self, fill: QColor, border: QColor, *, clip=True) -> None:
+        self._clip_drawing = clip
         self._roi_fill_color = QColor(fill)
         self._roi_border_color = QColor(border)
         self._rebuild_roi_pixmap()
@@ -535,6 +517,7 @@ class ImageCanvas(QWidget):
 
     def set_tool(self, tool: ROITool) -> None:
         self._commit_poly_edit(); self._commit_rect_edit()
+        self._component = None
         self._tool = tool; self._poly_pts = []; self._poly_snapped = False
         self.shape_drawing_changed.emit(False)
         self._rect_start = None; self._circ_centre = None
@@ -567,7 +550,11 @@ class ImageCanvas(QWidget):
         self._publish_view()
 
     def set_linked_view(self, enabled: bool = True) -> None:
-        self._linked_view = bool(enabled)
+        self._linked_view_state = self.view_state() if enabled else None
+
+    def _fit_zoom(self) -> float:
+        return 0.92 * min(max(1, self.width()) / max(1, self._image_px.width()),
+                          max(1, self.height()) / max(1, self._image_px.height()))
 
     def view_state(self):
         """Return image-space centre and zoom relative to fitted size."""
@@ -576,26 +563,25 @@ class ImageCanvas(QWidget):
         width, height = self._image_px.width(), self._image_px.height()
         center_x = (self.width() / 2 - self._pan_x) / max(self._zoom, 1e-12)
         center_y = (self.height() / 2 - self._pan_y) / max(self._zoom, 1e-12)
-        fit = min(max(1, self.width()) / max(1, width),
-                  max(1, self.height()) / max(1, height)) * 0.92
         return (center_x / max(1, width), center_y / max(1, height),
-                self._zoom / max(fit, 1e-12))
+                self._zoom / self._fit_zoom())
 
     def set_view_state(self, state) -> None:
         if self._image_px is None:
             return
         x, y, relative_zoom = state
+        if self._linked_view_state is not None:
+            self._linked_view_state = (x, y, relative_zoom)
         width, height = self._image_px.width(), self._image_px.height()
-        fit = min(max(1, self.width()) / max(1, width),
-                  max(1, self.height()) / max(1, height)) * 0.92
-        self._zoom = max(0.1, min(fit * float(relative_zoom), 40.0))
+        self._zoom = max(0.1, min(self._fit_zoom() * float(relative_zoom), 40.0))
         self._pan_x = self.width() / 2 - float(x) * width * self._zoom
         self._pan_y = self.height() / 2 - float(y) * height * self._zoom
         self.update()
 
     def _publish_view(self) -> None:
-        if self._linked_view and not self._view_feedback:
-            self.view_changed.emit(*self.view_state())
+        if self._linked_view_state is not None:
+            self._linked_view_state = self.view_state()
+            self.view_changed.emit(*self._linked_view_state)
 
     # ─────────────────────────────────────────────────────────────────────
     # Mouse events
@@ -611,6 +597,14 @@ class ImageCanvas(QWidget):
             return
 
         # ── Marker mode takes precedence over all ROI interaction ──
+        if self.picking_pixel and event.button() == Qt.MouseButton.LeftButton:
+            point = self._widget_to_image(pos)
+            if point is not None and self._image_arr is not None:
+                h, w = self._image_arr.shape
+                if 0 <= point.x() < w and 0 <= point.y() < h:
+                    self.pixel_picked.emit(int(point.x()), int(point.y()))
+            return
+
         if self._marker_mode and self._image_arr is not None:
             hit = self._hit_marker(wx, wy)
             if event.button() == Qt.MouseButton.LeftButton:
@@ -631,6 +625,11 @@ class ImageCanvas(QWidget):
                 if hit is not None:
                     self.remove_marker(hit)
                 return
+
+        if self._tool == ROITool.EDIT_MASK:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._begin_component_edit(pos)
+            return
 
         if self._poly_edit is not None:
             pe = self._poly_edit
@@ -733,9 +732,12 @@ class ImageCanvas(QWidget):
                 self.push_undo_state()
                 self._circ_centre = img_pt;
                 self._circ_radius = 0.0
-            elif self._tool == ROITool.ERASE:
+            elif self._tool in (ROITool.ERASE, ROITool.BRUSH):
                 self.push_undo_state()
                 self._erase_pts = [img_pt]
+                if self._roi_mask is None and self._image_arr is not None:
+                    self._roi_mask = np.zeros(self._image_arr.shape, bool)
+                self._apply_erase(commit=False)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -762,7 +764,6 @@ class ImageCanvas(QWidget):
                 self.update()
             return
         if self._marker_mode:
-            self._mouse_widget = event.position()
             self._mouse_img = self._widget_to_image(event.position())
             hit = self._hit_marker(event.position().x(), event.position().y())
             self.setCursor(Qt.CursorShape.OpenHandCursor if hit is not None
@@ -771,7 +772,7 @@ class ImageCanvas(QWidget):
             return
         pos, wx, wy = event.position(), event.position().x(), event.position().y()
         img_pt = self._widget_to_image(pos)
-        self._mouse_img, self._mouse_widget = img_pt, pos
+        self._mouse_img = img_pt
 
         if self._dragging:
             delta = pos.toPoint() - self._drag_start
@@ -822,18 +823,17 @@ class ImageCanvas(QWidget):
             elif self._tool == ROITool.RECTANGLE: self._rect_cur = img_pt
             elif self._tool == ROITool.CIRCLE and self._circ_centre:
                 self._circ_radius = math.hypot(img_pt.x() - self._circ_centre.x(), img_pt.y() - self._circ_centre.y())
-            elif self._tool == ROITool.ERASE:
-                self._erase_pts.append(img_pt); self._apply_erase()
+            elif self._tool in (ROITool.ERASE, ROITool.BRUSH):
+                if self._erase_pts:
+                    self._erase_pts.append(img_pt)
+                    self._apply_erase(commit=False)
 
         self.update()
 
         if img_pt is not None:
             px, py = int(img_pt.x()), int(img_pt.y())
-            val = float("nan")
-            if self._result_arr is not None:
-                H, W = self._result_arr.shape[:2]
-                if 0 <= py < H and 0 <= px < W: val = float(self._result_arr[py, px])
-            self.cursor_moved.emit(px, py, val)
+            # The receiving page samples its field at these image coordinates.
+            self.cursor_moved.emit(px, py, float("nan"))
 
     def mouseReleaseEvent(self, event) -> None:
         if self._marker_drag:
@@ -846,11 +846,22 @@ class ImageCanvas(QWidget):
 
         if event.button() == Qt.MouseButton.LeftButton:
             if self._poly_edit is not None: self._poly_edit.dragging = False; return
-            if self._rect_edit is not None: self._rect_edit.handle = None; self._rect_edit.moving = False; return
+            if self._rect_edit is not None:
+                if self._tool == ROITool.EDIT_MASK:
+                    self._finish_component_edit()
+                else:
+                    self._rect_edit.handle = None
+                    self._rect_edit.moving = False
+                return
             if self._tool == ROITool.RECTANGLE and self._rect_start: self._commit_rectangle()
             elif self._tool == ROITool.CIRCLE and self._circ_centre:
                 if self._circ_radius > 2: self._commit_circle()
-            elif self._tool == ROITool.ERASE: self._erase_pts = []
+            elif self._tool in (ROITool.ERASE, ROITool.BRUSH) and self._erase_pts:
+                point = self._widget_to_image(event.position())
+                if point is not None:
+                    self._erase_pts.append(point)
+                self._apply_erase()
+                self._erase_pts = []
 
     def wheelEvent(self, event) -> None:
         delta  = event.angleDelta().y()
@@ -909,9 +920,14 @@ class ImageCanvas(QWidget):
         painter.setTransform(self._get_transform())
         painter.drawPixmap(0, 0, self._image_px)
         if self._result_px is not None: painter.drawPixmap(0, 0, self._result_px)
+        if self._clip_drawing and self._drawing_clip is not None:
+            painter.save()
+            painter.setClipRegion(self._drawing_clip)
         # The context mask is already composited into _roi_px.
         if self._roi_px is not None: painter.drawPixmap(0, 0, self._roi_px)
         self._paint_roi_preview(painter)
+        if self._clip_drawing and self._drawing_clip is not None:
+            painter.restore()
 
         # ─── DRAW VISUAL SEED & SUBSET CIRCLE ───
         if self._seed_xy is not None:
@@ -1111,7 +1127,7 @@ class ImageCanvas(QWidget):
             painter.setBrush(QBrush(self._roi_fill_color))
             painter.drawEllipse(self._circ_centre, self._circ_radius, self._circ_radius)
 
-        elif self._tool == ROITool.ERASE and self._mouse_img:
+        elif self._tool in (ROITool.ERASE, ROITool.BRUSH) and self._mouse_img:
             r = self._erase_image_radius()
             painter.setPen(QPen(self._ERASE_COLOR, 1.5 / self._zoom))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1160,6 +1176,63 @@ class ImageCanvas(QWidget):
     # Commit Helpers
     # ─────────────────────────────────────────────────────────────────────
 
+    def _begin_component_edit(self, pos):
+        """Select a raster island, including holes, without rebuilding a polygon."""
+        import cv2
+        if self._roi_mask is None:
+            return
+        self._drag_start = pos.toPoint()
+        if self._rect_edit is not None:
+            hit = self._rect_edit.hit_handle(pos.x(), pos.y(), self._zoom,
+                                             self._pan_x, self._pan_y)
+            if hit is not None:
+                self._rect_edit.handle = hit
+                return
+
+        self._component = self._rect_edit = None
+        point = self._widget_to_image(pos)
+        h, w = self._roi_mask.shape
+        self.update()
+        if point is None or not (0 <= point.x() < w and 0 <= point.y() < h):
+            return
+        x, y = int(point.x()), int(point.y())
+        if not self._roi_mask[y, x]:
+            return
+        labels = self._roi_mask.astype(np.uint8)
+        _, _, _, (left, top, width, height) = cv2.floodFill(labels, None, (x, y), 2, flags=8)
+        island = labels[top:top+height, left:left+width] == 2
+        self._component = left, top, island
+        self._rect_edit = _RectEdit(QRectF(left, top, width, height))
+        self._rect_edit.moving = True
+
+    def _finish_component_edit(self):
+        edit = self._rect_edit
+        if self._component is None or self._roi_mask is None:
+            return
+        edit.moving = False
+        edit.handle = None
+        left, top, island = self._component
+        h, w = island.shape
+        height, width = self._roi_mask.shape
+        # Keep the whole selection on the image. Index only the selected
+        # island so other shapes in the same bounding box stay untouched.
+        rw = min(width, max(1, round(edit.rect.width())))
+        rh = min(height, max(1, round(edit.rect.height())))
+        x = max(0, min(width-rw, round(edit.rect.left())))
+        y = max(0, min(height-rh, round(edit.rect.top())))
+        edit.rect = QRectF(x, y, rw, rh)
+        self.update()
+        if (x, y, rw, rh) == (left, top, w, h):
+            return
+        rows = ((np.arange(rh)+.5)*h/rh).astype(int)
+        cols = ((np.arange(rw)+.5)*w/rw).astype(int)
+        moved = island[np.ix_(rows, cols)]
+        self._roi_mask[top:top+h, left:left+w] &= ~island
+        self._roi_mask[y:y+rh, x:x+rw] |= moved
+        self._component = x, y, moved
+        self._rebuild_roi_pixmap()
+        self.roi_changed.emit(self._roi_mask.copy())
+
     def _try_enter_edit(self, widget_pos: QPointF, img_pt: QPointF) -> None:
         if self._committed_poly and len(self._committed_poly) >= 3:
             if _point_in_polygon(img_pt, self._committed_poly):
@@ -1185,6 +1258,10 @@ class ImageCanvas(QWidget):
 
     def _commit_rect_edit(self) -> None:
         if self._rect_edit is None: return
+        if self._tool == ROITool.EDIT_MASK:
+            self._component = self._rect_edit = None
+            self.update()
+            return
         re = self._rect_edit
         if self._image_arr is not None:
             H, W = self._image_arr.shape
@@ -1235,17 +1312,30 @@ class ImageCanvas(QWidget):
         self._merge_mask((xg - self._circ_centre.x()) ** 2 + (yg - self._circ_centre.y()) ** 2 <= self._circ_radius ** 2)
         self._circ_centre = None; self._circ_radius = 0.0; self.update()
 
-    def _apply_erase(self) -> None:
-        if self._image_arr is None or not self._erase_pts or self._roi_mask is None: return
-        H, W = self._image_arr.shape
-        r = self._erase_image_radius()
-        for pt in self._erase_pts[-2:]:
-            cx, cy = pt.x(), pt.y()
-            y1, y2 = max(0, math.floor(cy-r)), min(H, math.ceil(cy+r)+1)
-            x1, x2 = max(0, math.floor(cx-r)), min(W, math.ceil(cx+r)+1)
+    def _apply_erase(self, commit=True) -> None:
+        if self._image_arr is None or not self._erase_pts or self._roi_mask is None:
+            return
+        height, width = self._image_arr.shape
+        radius = self._erase_image_radius()
+        start, end = self._erase_pts[-2:][0], self._erase_pts[-1]
+        distance = math.hypot(end.x()-start.x(), end.y()-start.y())
+        steps = max(1, math.ceil(distance / max(.5, radius * .5)))
+        for i in range(steps+1):
+            cx = start.x() + (end.x()-start.x()) * i/steps
+            cy = start.y() + (end.y()-start.y()) * i/steps
+            y1, y2 = max(0, math.floor(cy-radius)), min(height, math.ceil(cy+radius)+1)
+            x1, x2 = max(0, math.floor(cx-radius)), min(width, math.ceil(cx+radius)+1)
+            if x1 >= x2 or y1 >= y2:
+                continue
             yg, xg = np.ogrid[y1:y2, x1:x2]
-            self._roi_mask[y1:y2, x1:x2][(xg-cx)**2+(yg-cy)**2 <= r**2] = False
-        self._rebuild_roi_pixmap(); self.roi_changed.emit(self._roi_mask.copy())
+            disk = (xg-cx)**2 + (yg-cy)**2 <= radius**2
+            if self._tool == ROITool.BRUSH and self._constraint_mask is not None:
+                disk &= self._constraint_mask[y1:y2, x1:x2]
+            self._roi_mask[y1:y2, x1:x2][disk] = self._tool == ROITool.BRUSH
+        self._rebuild_roi_pixmap()
+        self.update()
+        if commit:
+            self.roi_changed.emit(self._roi_mask.copy())
 
     def _erase_image_radius(self) -> float:
         """Return the fixed screen-space eraser radius in image pixels."""
@@ -1361,26 +1451,17 @@ class ImageCanvas(QWidget):
         if self._image_px is None: return
         iw, ih = self._image_px.width(), self._image_px.height()
         ww, wh = max(1, self.width()), max(1, self.height())
-        self._zoom = min(ww / iw, wh / ih) * 0.92
+        self._zoom = self._fit_zoom()
         self._pan_x = (ww - iw * self._zoom) / 2.0
         self._pan_y = (wh - ih * self._zoom) / 2.0
+        if self._linked_view_state is not None:
+            self._linked_view_state = (0.5, 0.5, 1.0)
 
     def resizeEvent(self, event) -> None:
-        if self._image_px is not None:
-            if self._linked_view:
-                old = event.oldSize()
-                if old.width() > 0 and old.height() > 0:
-                    width, height = self._image_px.width(), self._image_px.height()
-                    fit_old = min(old.width() / max(1, width),
-                                  old.height() / max(1, height)) * 0.92
-                    state = ((old.width() / 2 - self._pan_x) /
-                             max(self._zoom, 1e-12) / max(1, width),
-                             (old.height() / 2 - self._pan_y) /
-                             max(self._zoom, 1e-12) / max(1, height),
-                             self._zoom / max(fit_old, 1e-12))
-                    self.set_view_state(state)
-            else:
-                self._fit_to_window()
+        if self._linked_view_state is None:
+            self._fit_to_window()
+        else:
+            self.set_view_state(self._linked_view_state)
         super().resizeEvent(event)
 
     # ─────────────────────────────────────────────────────────────────────
@@ -1446,7 +1527,6 @@ class ImageCanvas(QWidget):
         self._marker_draw_pts = []
         self._marker_sel = -1
         self._streak_paths = []
-        self._streak_path = None
         self.markers_changed.emit([])
         self.marker_selected.emit(-1)
         self.update()
@@ -1487,8 +1567,6 @@ class ImageCanvas(QWidget):
         colors     : optional per-line QColor / colour string
         lost_flags : optional per-line bool -- track was lost before the frame
         """
-        self._streaklines = lines
-        self._streak_path = None
         self._streak_paths = []
         if not lines:
             self.update()

@@ -9,6 +9,8 @@ from typing import Callable, Optional
 import numpy as np
 
 
+DYNAMIC_ROI_METHODS = ("None", "Layers")
+
 _SOLVER_COMPONENTS = None
 
 
@@ -55,7 +57,8 @@ class DICParams:
     # Maximum recovery passes. A sequence stops early as soon as a pass accepts
     # no additional subsets.
     hole_recovery_passes: int = 3
-    dynamic_roi:    str   = "Hybrid"
+    dynamic_roi:    str   = "None"
+    # Legacy session import only. New detector settings belong to individual masks.
     # Texture threshold for the dynamic ROI, normalised to [0, 1]. None keeps
     # the automatic (Otsu on the reference frame) choice.
     dynamic_roi_threshold: Optional[float] = None
@@ -131,6 +134,7 @@ def run_rg_dic(
     cancel_flag: Optional[list] = None,
     guess_u: float = 0.0,
     guess_v: float = 0.0,
+    destination_mask=None, minimum_support=0.30,
 ) -> DICResult:
     (BSplineInterpolator, circular_subset, image_gradient, _, _, _,
      infer_intensity_scale) = _solver_components()
@@ -140,6 +144,25 @@ def run_rg_dic(
     H, W = ref_image.shape
     grid_x, grid_y = _build_grid(roi_mask, params.subset_radius, params.subset_spacing)
     n_total = len(grid_x)
+    if destination_mask is not None:
+        from scipy.ndimage import distance_transform_edt
+
+        if not n_total or not destination_mask.any():
+            # An empty frame is a dropout, not a reason to abort the sequence.
+            return DICResult(*(np.full((H, W), np.nan) for _ in range(7)),
+                             np.zeros((H, W), bool), grid_x, grid_y)
+
+        def extend(image, mask):
+            # Gradients, spline coefficients and NCC initialization must not
+            # depend on the intensities of the tool or background.
+            if mask.all():
+                return image
+            nearest = distance_transform_edt(~mask, return_distances=False,
+                                             return_indices=True)
+            return image[tuple(nearest)]
+
+        ref_image = extend(ref_image, roi_mask)
+        cur_image = extend(cur_image, destination_mask)
     if n_total == 0:
         raise ValueError("No valid subset centres. Reduce subset_radius or subset_spacing.")
 
@@ -163,87 +186,90 @@ def run_rg_dic(
     order  = np.lexsort((grid_x, grid_y))
     gx_s, gy_s = grid_x[order], grid_y[order]
     splits = np.array_split(np.arange(n_total), n_workers)
-    domains = [(gx_s[s], gy_s[s]) for s in splits if len(s) > 0]
-    n_workers = len(domains)
-
-    domain_seeds = []
-    for i, (dxg, dyg) in enumerate(domains):
-        if i == 0:
-            best = int(np.argmin((dxg - seed_xy[0])**2 + (dyg - seed_xy[1])**2))
+    # Propagation uses four neighbours. Seed every connected piece of each
+    # worker's grid, including pieces separated by the worker partition.
+    from scipy.ndimage import label
+    domains = []
+    for part in splits:
+        if not part.size:
+            continue
+        x, y = gx_s[part], gy_s[part]
+        ix = (x - x.min()) // params.subset_spacing
+        iy = (y - y.min()) // params.subset_spacing
+        occupied = np.zeros((iy.max() + 1, ix.max() + 1), dtype=bool)
+        occupied[iy, ix] = True
+        labels, count = label(occupied)
+        if count == 1:
+            domains.append((x, y))
         else:
-            cx, cy = dxg.mean(), dyg.mean()
-            best = int(np.argmin((dxg - cx)**2 + (dyg - cy)**2))
-        domain_seeds.append((int(dxg[best]), int(dyg[best])))
+            ids = labels[iy, ix]
+            indices = np.argsort(ids, kind="stable")
+            for group in np.split(indices, np.flatnonzero(np.diff(ids[indices])) + 1):
+                domains.append((x[group], y[group]))
+    n_workers = min(n_workers, len(domains))
+
+    nearest = np.argmin((grid_x - seed_xy[0])**2 + (grid_y - seed_xy[1])**2)
+    domain_seeds = []
+    for dxg, dyg in domains:
+        chosen = np.flatnonzero((dxg == grid_x[nearest]) & (dyg == grid_y[nearest]))
+        if chosen.size:
+            domain_seeds.append(int(chosen[0]))
+        else:
+            dist = (dxg - dxg.mean())**2 + (dyg - dyg.mean())**2
+            domain_seeds.append(int(np.argmin(dist)))
 
     shape = (H, W)
+    # Each domain owns distinct grid points. Workers write directly to their
+    # own pixels in the final result, including during neighbour recovery.
+    result = DICResult(
+        u=np.full(shape, np.nan), v=np.full(shape, np.nan),
+        du_dx=np.full(shape, np.nan), du_dy=np.full(shape, np.nan),
+        dv_dx=np.full(shape, np.nan), dv_dy=np.full(shape, np.nan),
+        corr=np.full(shape, np.nan), analyzed=np.zeros(shape, dtype=bool),
+        grid_x=grid_x, grid_y=grid_y,
+    )
 
     import threading
     shared_state = {"done": 0, "total": n_total}
     progress_lock = threading.Lock()
 
-    def global_cb(frac, msg):
-        if progress_cb:
-            try:
-                progress_cb(frac, msg)
-            except Exception:
-                pass
-
     args_list = [
         (ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
          dxg, dyg, dx_sub, dy_sub,
-         params, seed, shape, cancel_flag, global_cb, shared_state, progress_lock,
-         guess_u, guess_v, roi_mask, intensity_scale)
-        for i, ((dxg, dyg), seed) in enumerate(zip(domains, domain_seeds))
+         params, seed, result, cancel_flag, progress_cb, shared_state, progress_lock,
+         guess_u, guess_v, roi_mask, intensity_scale, destination_mask, minimum_support)
+        for (dxg, dyg), seed in zip(domains, domain_seeds)
     ]
 
-    results = [None] * n_workers
     if n_workers == 1:
-        results[0] = _run_domain(*args_list[0])
+        for args in args_list:
+            _run_domain(*args)
     else:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            fmap = {pool.submit(_run_domain, *a): i for i, a in enumerate(args_list)}
-            for fut in as_completed(fmap):
-                results[fmap[fut]] = fut.result()
-
-    u_f = np.full(shape, np.nan); v_f = np.full(shape, np.nan)
-    du_dx_f = np.full(shape, np.nan); du_dy_f = np.full(shape, np.nan)
-    dv_dx_f = np.full(shape, np.nan); dv_dy_f = np.full(shape, np.nan)
-    corr_f  = np.full(shape, np.nan); ana = np.zeros(shape, dtype=bool)
-    for r in results:
-        if r is None: continue
-        m = r["analyzed"]
-        u_f[m]=r["u"][m]; v_f[m]=r["v"][m]
-        du_dx_f[m]=r["du_dx"][m]; du_dy_f[m]=r["du_dy"][m]
-        dv_dx_f[m]=r["dv_dx"][m]; dv_dy_f[m]=r["dv_dy"][m]
-        corr_f[m]=r["corr"][m]; ana[m]=True
+            futures = [pool.submit(_run_domain, *args) for args in args_list]
+            for future in as_completed(futures):
+                future.result()
 
     _report(progress_cb, 1.0, "Done.")
-    return DICResult(
-        u=u_f, v=v_f, du_dx=du_dx_f, du_dy=du_dy_f,
-        dv_dx=dv_dx_f, dv_dy=dv_dy_f,
-        corr=corr_f, analyzed=ana,
-        grid_x=grid_x, grid_y=grid_y,
-    )
+    return result
 
 
 def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
                 domain_gx, domain_gy, dx_sub, dy_sub,
-                params, seed_xy, shape, cancel_flag, progress_cb,
+                params, seed_idx, result, cancel_flag, progress_cb,
                 shared_state, lock, guess_u, guess_v, roi_mask=None,
-                intensity_scale=255.0):
+                intensity_scale=255.0, destination_mask=None, minimum_support=0.30):
     (_, _, _, ncc_initial_guess, precompute_subset, run_icgn,
      _) = _solver_components()
 
+    ncc_options = {} if destination_mask is None else dict(
+        source_mask=roi_mask, destination_mask=destination_mask,
+        minimum_support=minimum_support)
     step = params.subset_spacing
     cutoff_disp = float(step + 1)
     n_pts = len(domain_gx)
 
     grid_map = {(int(domain_gx[i]), int(domain_gy[i])): i for i in range(n_pts)}
-
-    u_f = np.full(shape, np.nan); v_f = np.full(shape, np.nan)
-    du_dx = np.full(shape, np.nan); du_dy = np.full(shape, np.nan)
-    dv_dx = np.full(shape, np.nan); dv_dy = np.full(shape, np.nan)
-    corr_f = np.full(shape, np.nan); ana = np.zeros(shape, dtype=bool)
 
     solved   = np.zeros(n_pts, dtype=bool)
     attempts = np.zeros(n_pts, dtype=np.int8)
@@ -258,11 +284,51 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
         sd = sd_cache.get(idx)
         if sd is None:
             sd = precompute_subset(ref_f64, grad_x, grad_y, x, y, dx_sub, dy_sub,
-                                   roi_mask if params.mask_subsets_to_roi else None,
+                                   roi_mask if destination_mask is not None or params.mask_subsets_to_roi else None,
                                    order=int(getattr(params, 'shape_order', 1)),
                                    intensity_scale=intensity_scale)
             sd_cache[idx] = sd
         return sd
+
+    def refine(interp, subset, guess, *args, **kwargs):
+        if destination_mask is None:
+            return run_icgn(interp, subset, guess, *args, **kwargs)
+        from .icgn import warp_points
+
+        x, y = subset.center_x, subset.center_y
+        required = max(6, int(np.ceil(minimum_support * len(dx_sub))))
+        dx, dy = subset.dx, subset.dy
+        height, width = destination_mask.shape
+
+        def supported(p):
+            u, v = warp_points(p, dx, dy)
+            xx, yy = np.rint(x + u), np.rint(y + v)
+            keep = (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
+            keep[keep] = destination_mask[yy[keep].astype(int), xx[keep].astype(int)]
+            return keep
+
+        # Freeze support within each inverse-compositional solve. Rebuild
+        # normalization and Hessian whenever the warp drops more pixels.
+        keep = supported(guess)
+        for _ in range(4):
+            if keep.sum() < required:
+                break
+            if not keep.all():
+                dx, dy = dx[keep], dy[keep]
+                subset = precompute_subset(ref_f64, grad_x, grad_y, x, y, dx, dy,
+                                           order=params.shape_order,
+                                           intensity_scale=intensity_scale)
+                if not subset.valid:
+                    break
+            if not np.isfinite(subset.cond) or subset.cond > 1e12:
+                break
+            guess, score, converged = run_icgn(interp, subset, guess, *args, **kwargs)
+            if not np.isfinite(score):
+                break
+            keep = supported(guess)
+            if keep.all():
+                return guess, score, converged
+        return guess, np.inf, False
 
     def try_point(idx, p_guess, disp_limit):
         """Run IC-GN at grid point idx. Returns (accepted, p, cls)."""
@@ -270,7 +336,7 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
         sd_nb = get_sd(idx, x, y)
         if not sd_nb.valid:
             return False, None, np.inf
-        p_opt, cls_opt, _ = run_icgn(cur_interp, sd_nb, p_guess,
+        p_opt, cls_opt, _ = refine(cur_interp, sd_nb, p_guess,
                                         params.max_iter, params.conv_tol,
                                         intensity_scale=intensity_scale)
         good = (cls_opt < params.corr_cutoff and
@@ -280,16 +346,18 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
 
     def commit(idx, p_opt, cls_opt):
         x, y = int(domain_gx[idx]), int(domain_gy[idx])
-        _store(u_f, v_f, du_dx, du_dy, dv_dx, dv_dy, corr_f, ana, x, y, p_opt, cls_opt)
+        result.u[y, x], result.v[y, x] = p_opt[:2]
+        result.du_dx[y, x], result.du_dy[y, x] = p_opt[2:4]
+        result.dv_dx[y, x], result.dv_dy[y, x] = p_opt[4:6]
+        result.corr[y, x] = cls_opt
+        result.analyzed[y, x] = True
         solved[idx] = True
         best_cls[idx] = cls_opt
+        del sd_cache[idx]
 
     # ---------------- seed ----------------
     # A domain whose seed is bad produces nothing at all, so try several
     # candidates rather than trusting the first one unconditionally.
-    sx, sy = _snap(seed_xy[0], seed_xy[1], domain_gx, domain_gy)
-    seed_idx = grid_map.get((sx, sy), 0)
-
     seed_order = [seed_idx]
     if n_pts > 1:
         # fall back to the highest-contrast subsets in the domain: contrast is
@@ -302,19 +370,18 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
         cand = np.arange(0, n_pts, max(1, n_pts // 400))[np.argsort(-contrast)]
         seed_order += [int(c) for c in cand[:12] if int(c) != seed_idx]
 
-    seeded = False
     for cand_idx in seed_order:
         if cancel_flag[0]:
-            break
+            return
         cx_, cy_ = int(domain_gx[cand_idx]), int(domain_gy[cand_idx])
         u0, v0, _ = ncc_initial_guess(ref_f64, cur_image_raw, cx_, cy_,
                                       params.subset_radius, params.search_radius,
-                                      guess_u, guess_v)
+                                      guess_u, guess_v, **ncc_options)
         p0_guess = np.array([u0, v0, 0., 0., 0., 0.])
         sd0 = get_sd(cand_idx, cx_, cy_)
         if not sd0.valid:
             continue
-        p0, cls0, conv0 = run_icgn(cur_interp, sd0, p0_guess,
+        p0, cls0, conv0 = refine(cur_interp, sd0, p0_guess,
                                    params.max_iter, params.conv_tol,
                                    intensity_scale=intensity_scale)
         # The seed sets the initial guess for every other point in the domain,
@@ -322,20 +389,14 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
         if conv0 and cls0 < min(params.corr_cutoff, 0.5):
             commit(cand_idx, p0, cls0)
             seed_idx = cand_idx
-            seeded = True
             break
-
-    if not seeded:
-        return dict(u=u_f, v=v_f, du_dx=du_dx, du_dy=du_dy,
-                    dv_dx=dv_dx, dv_dy=dv_dy, corr=corr_f, analyzed=ana)
+    else:
+        return
 
     with lock:
         shared_state["done"] += 1
 
-    heap = [(best_cls[seed_idx], seed_idx, p_global_copy(u_f, v_f, du_dx, du_dy,
-                                                         dv_dx, dv_dy,
-                                                         int(domain_gx[seed_idx]),
-                                                         int(domain_gy[seed_idx])))]
+    heap = [(cls0, seed_idx, p0[:6].copy())]
 
     local_steps = 0
     report_interval = max(1, shared_state["total"] // 100)
@@ -406,14 +467,15 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
             if best_nb is None:
                 continue
             bx, by = int(domain_gx[best_nb]), int(domain_gy[best_nb])
-            p_par = np.array([u_f[by, bx], v_f[by, bx], du_dx[by, bx],
-                              du_dy[by, bx], dv_dx[by, bx], dv_dy[by, bx]])
+            p_par = (result.u[by, bx], result.v[by, bx],
+                     result.du_dx[by, bx], result.du_dy[by, bx],
+                     result.dv_dx[by, bx], result.dv_dy[by, bx])
             ddx, ddy = float(x - bx), float(y - by)
             if recovery_mode == "ncc":
                 u0, v0, _ = ncc_initial_guess(
                     ref_f64, cur_image_raw, x, y,
                     params.subset_radius, params.search_radius,
-                    float(p_par[0]), float(p_par[1]))
+                    float(p_par[0]), float(p_par[1]), **ncc_options)
                 p_i = np.array([u0, v0, p_par[2], p_par[3],
                                 p_par[4], p_par[5]])
             else:
@@ -432,14 +494,6 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
 
     flush_progress(force=True)
 
-    return dict(u=u_f, v=v_f, du_dx=du_dx, du_dy=du_dy,
-                dv_dx=dv_dx, dv_dy=dv_dy, corr=corr_f, analyzed=ana)
-
-
-def p_global_copy(u_f, v_f, du_dx, du_dy, dv_dx, dv_dy, x, y):
-    return np.array([u_f[y, x], v_f[y, x], du_dx[y, x],
-                     du_dy[y, x], dv_dx[y, x], dv_dy[y, x]])
-
 
 def _build_grid(roi_mask, radius, spacing):
     H, W = roi_mask.shape
@@ -449,18 +503,6 @@ def _build_grid(roi_mask, radius, spacing):
     gx, gy = gx.ravel(), gy.ravel()
     m = roi_mask[gy, gx]
     return gx[m], gy[m]
-
-
-def _snap(x, y, gx, gy):
-    i = int(np.argmin((gx-x)**2+(gy-y)**2))
-    return int(gx[i]), int(gy[i])
-
-
-def _store(u_f,v_f,du_dx,du_dy,dv_dx,dv_dy,corr_f,ana,cx,cy,p,cls):
-    u_f[cy,cx]=p[0]; v_f[cy,cx]=p[1]
-    du_dx[cy,cx]=p[2]; du_dy[cy,cx]=p[3]
-    dv_dx[cy,cx]=p[4]; dv_dy[cy,cx]=p[5]
-    corr_f[cy,cx]=cls; ana[cy,cx]=True
 
 
 def _report(cb, frac, msg):

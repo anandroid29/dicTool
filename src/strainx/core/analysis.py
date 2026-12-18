@@ -2,8 +2,8 @@
 analysis.py — DICAnalysis with strain rate computation, frame-sync support, and batched GPU execution.
 """
 from __future__ import annotations
-import importlib.util
 import csv
+import json
 import os, time
 import threading
 from collections import OrderedDict
@@ -21,9 +21,10 @@ except ImportError:
     _HAVE_CV2 = False
 
 from .rg_dic import DICParams
+from .roi_detector import LayerDetector as DynamicROI, _local_contrast, _sobel_magnitude
 from .compact_field import CompactField, CompactMask, finite_values
 from .roi_loader import load_roi_mask
-from .stats import field_summary, robust_limits
+from .stats import robust_limits
 from .units import Calibration
 
 
@@ -71,28 +72,8 @@ def _result_f32(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
     return out
 
 
-def _compact_field(arr: np.ndarray, valid: np.ndarray,
-                   indices: Optional[np.ndarray] = None) -> CompactField:
-    """Pack one completed solver field at its valid subset centres."""
-    if indices is None:
-        indices = np.flatnonzero(np.asarray(valid, dtype=bool).reshape(-1)).astype(
-            np.uint32, copy=False)
-    return CompactField.from_dense(arr, indices=indices)
-
-
-def _finite_measurement_mask(base: np.ndarray, *fields: np.ndarray) -> np.ndarray:
-    """One validity rule for solver output, derivatives, display and export."""
-    valid = np.asarray(base, dtype=bool).copy()
-    for field in fields:
-        valid &= np.isfinite(field)
-    return valid
-
-
-def _mask_invalid(valid: np.ndarray, *fields: np.ndarray) -> None:
-    """Replace every rejected or non-finite measurement with NaN in-place."""
-    for field in fields:
-        if field is not None:
-            field[~valid | ~np.isfinite(field)] = np.nan
+def _finite_measurement_mask(u: np.ndarray, v: np.ndarray, corr: np.ndarray) -> np.ndarray:
+    return np.isfinite(u) & np.isfinite(v) & np.isfinite(corr)
 
 
 def _dynamic_measurement_mask(
@@ -327,6 +308,7 @@ class _HypotView(_LazyView):
 
 
 class DICAnalysis:
+    approved_masks = None
     # Tests and lightweight integrations sometimes instantiate with
     # object.__new__; class defaults keep trajectory helpers usable there.
     _path_cache: Optional[dict] = None
@@ -379,6 +361,8 @@ class DICAnalysis:
 
         # Operator overrides for the dynamic ROI, in reference-frame coordinates.
         # Arrays, so they live here rather than in the JSON-serialised params.
+        self.fixed_layers = []
+        self.dynamic_selection = {}
         self.dynamic_include_mask: Optional[np.ndarray] = None
         self.dynamic_exclude_mask: Optional[np.ndarray] = None
         # Exact displayed-frame overrides. Each sparse entry may contain an
@@ -394,6 +378,9 @@ class DICAnalysis:
         self.last_hdf5_directory: str = os.path.expanduser("~")
 
         self.load_settings()
+        # Preferences can enable the editor, but never add a detector to a new project.
+        if self.params.dynamic_roi not in ("None", None):
+            self.params.dynamic_roi = "Layers"
 
     def _release_loaded_hdf5(self) -> None:
         handle = getattr(self, "_hdf5_handle", None)
@@ -408,23 +395,76 @@ class DICAnalysis:
     def __del__(self):
         self._release_loaded_hdf5()
 
-    def make_dynamic_roi(self) -> "DynamicROI":
-        """Build the dynamic ROI from params + operator overrides.
+    def _live_masks(self):
+        if self.params.dynamic_roi in ("None", None):
+            return None
+        from .roi_timeline import SequenceMasks
+        return SequenceMasks(self)
 
-        Single construction point so the CPU and GPU paths cannot drift apart
-        in how they interpret the threshold and include/exclude masks.
-        """
-        return DynamicROI(
-            self.params.dynamic_roi,
-            keep_min_area_frac=getattr(self.params, "dynamic_roi_min_area_frac", 0.02),
-            threshold=getattr(self.params, "dynamic_roi_threshold", None),
-            include_mask=self.dynamic_include_mask,
-            exclude_mask=self.dynamic_exclude_mask,
-            roi_mask=self._roi_mask,
-            fill_holes=getattr(self.params, "dynamic_roi_fill_holes", True),
-            hysteresis=(0.03 if bool(getattr(
-                self.params, "dynamic_roi_hysteresis", False)) else 0.0),
-        )
+    def restore_roi_setup(self, f):
+        """Read only the setup needed to reproduce the ROI from an HDF5 session."""
+        self.dynamic_selection = json.loads(f.attrs.get("dynamic_roi_selection", "{}"))
+        self.params.dynamic_roi = "None"
+        if "dynamic_roi" in f.attrs:
+            method = f.attrs["dynamic_roi"]
+            self.params.dynamic_roi = method.decode() if isinstance(method, bytes) else str(method)
+            threshold = float(f.attrs.get("dynamic_roi_threshold", np.nan))
+            self.params.dynamic_roi_threshold = (
+                None if not np.isfinite(threshold) else threshold)
+            self.params.dynamic_roi_min_area_frac = float(f.attrs.get(
+                "dynamic_roi_min_area_frac",
+                getattr(self.params, "dynamic_roi_min_area_frac", 0.02)))
+            self.params.dynamic_roi_fill_holes = bool(f.attrs.get(
+                "dynamic_roi_fill_holes",
+                getattr(self.params, "dynamic_roi_fill_holes", True)))
+            self.params.dynamic_roi_hysteresis = bool(f.attrs.get(
+                "dynamic_roi_hysteresis",
+                getattr(self.params, "dynamic_roi_hysteresis", False)))
+
+        if self.params.dynamic_roi == "Layers" and not f.attrs.get("dynamic_static_base", False):
+            self.dynamic_selection["empty_base"] = True
+
+        def read_mask(name):
+            return f[name][:].astype(bool, copy=False) if name in f else None
+
+        self._roi_mask = read_mask("roi_mask")
+        from .roi_timeline import MaskTimeline, read_layers
+        self.fixed_layers = read_layers(f)
+        self.approved_masks = MaskTimeline.load(f, self._roi_mask)
+        self._strain_origin_mask = read_mask("strain_origin_mask")
+        self.dynamic_include_mask = read_mask("dynamic_include_mask")
+        self.dynamic_exclude_mask = read_mask("dynamic_exclude_mask")
+        for name in ("dynamic_frame_overrides", "dynamic_future_overrides"):
+            overrides = {}
+            setattr(self, name, overrides)
+            if name not in f:
+                continue
+            for key, group in f[name].items():
+                try:
+                    frame_index = int(key.rsplit("_", 1)[-1])
+                except (TypeError, ValueError):
+                    continue
+                entry: dict[str, object] = {}
+                if (name == "dynamic_future_overrides" and
+                        bool(group.attrs.get("reset", False))):
+                    entry["reset"] = True
+                if "threshold" in group.attrs:
+                    entry["threshold"] = float(group.attrs["threshold"])
+                if "replace" in group.attrs:
+                    entry["replace"] = bool(group.attrs["replace"])
+                for channel in ("include", "exclude"):
+                    if channel in group:
+                        entry[channel] = group[channel][:].astype(bool)
+                if entry:
+                    overrides[frame_index] = entry
+
+        if self._roi_mask is not None and self.params.dynamic_roi not in ("None", "Layers", None):
+            from .roi_layers import migrate_layers
+            migrate_layers(self, self._roi_mask.shape)
+
+    def frame_lab(self, index: int) -> np.ndarray:
+        path = self.ref_path if index == 0 else self.def_paths[index - 1]
+        return _load_lab(path)
 
     def dynamic_threshold_for_frame(self, frame_index: int) -> Optional[float]:
         """Effective normalised threshold for one displayed sequence frame."""
@@ -444,12 +484,21 @@ class DICAnalysis:
 
     def apply_dynamic_frame_override(
             self, mask: Optional[np.ndarray], frame_index: int,
-            *, clip_static: bool = False) -> Optional[np.ndarray]:
+            *, clip_static: bool = False, apply_global: bool = False,
+            intermediate=None) -> Optional[np.ndarray]:
         """Apply exact-frame decisions after the global Dynamic ROI base."""
         if mask is None:
             return None
         out = np.asarray(mask, dtype=bool).copy()
+        if apply_global:
+            if self.dynamic_exclude_mask is not None:
+                out &= ~self.dynamic_exclude_mask
+            if self.dynamic_include_mask is not None:
+                out |= self.dynamic_include_mask
         entry = self.dynamic_override_for_frame(frame_index)
+        if intermediate:
+            entry.update(intermediate)
+            entry.update(self.dynamic_frame_overrides.get(frame_index, {}))
         exclude = entry.get("exclude")
         include = entry.get("include")
         if bool(entry.get("replace", False)):
@@ -480,16 +529,16 @@ class DICAnalysis:
             return None
         static = (self._roi_mask if self._roi_mask is not None
                   else np.ones(base.shape, dtype=bool))
-        roi = self.make_dynamic_roi()
-        roi.calibrate(base)
         frame_index = int(getattr(self, "strain_start_frame", 0))
-        roi.set_threshold_normalised(
-            self.dynamic_threshold_for_frame(frame_index))
-        dynamic = roi.mask(base, reference_frame=True)
-        if dynamic is None:
+        if self.approved_masks is not None:
+            return static & self.approved_masks.mask(frame_index)
+        sequence = self._live_masks()
+        if sequence is None:
             return static.copy()
-        return self.apply_dynamic_frame_override(
-            dynamic, frame_index, clip_static=True)
+        if sequence.temporal:
+            for index in range(frame_index):
+                sequence.mask(index, self.frame_image(index))
+        return static & sequence.mask(frame_index, base)
 
     def frame_image(self, frame_index: int) -> Optional[np.ndarray]:
         """Load a full-sequence frame where 0 is the imported reference."""
@@ -528,9 +577,12 @@ class DICAnalysis:
         self._ref_image = _load_image(path)
         self._preview_frame_index = None
         self._preview_frame_image = None
+        self.approved_masks = None
         self._roi_mask = None
         self._strain_origin_mask = None
         self.strain_start_frame = 0
+        self.dynamic_selection = {}
+        self.fixed_layers = []
         self.dynamic_include_mask = None
         self.dynamic_exclude_mask = None
         self.dynamic_frame_overrides = {}
@@ -541,10 +593,12 @@ class DICAnalysis:
         # a frame is added.
         self._release_loaded_hdf5()
         self.results.clear()
+        self.approved_masks = None
         self.def_paths.append(path)
 
     def clear_deformed(self) -> None:
         self._release_loaded_hdf5()
+        self.approved_masks = None
         self.def_paths.clear()
         self._preview_frame_index = None
         self._preview_frame_image = None
@@ -556,6 +610,7 @@ class DICAnalysis:
         if self._ref_image is not None and mask.shape != self._ref_image.shape:
             raise ValueError(f"ROI mask shape {mask.shape} != reference {self._ref_image.shape}")
         self._release_loaded_hdf5()
+        self.approved_masks = None
         self._roi_mask = mask.astype(bool)
         if self._strain_origin_mask is not None:
             self._strain_origin_mask &= self._roi_mask
@@ -600,8 +655,11 @@ class DICAnalysis:
     def clear_roi(self) -> None:
         """Clear ROI state and every result/override that depends on it."""
         self._release_loaded_hdf5()
+        self.approved_masks = None
         self._roi_mask = None
         self._strain_origin_mask = None
+        self.fixed_layers = []
+        self.dynamic_selection = {}
         self.dynamic_include_mask = None
         self.dynamic_exclude_mask = None
         self.dynamic_frame_overrides = {}
@@ -636,7 +694,16 @@ class DICAnalysis:
         if postprocess and not retain_results:
             raise ValueError("Post-processing requires retained correlation results.")
 
-        if use_gpu:
+        from strainx import CPU_ONLY
+
+        timeline = self.approved_masks
+        if timeline is not None:
+            if len(timeline.areas) != 1 + len(self.def_paths):
+                raise ValueError("Sequence changed. Review Dynamic ROI again.")
+            if use_gpu and progress_cb:
+                progress_cb(0, "Using CPU for two-frame subset masking.")
+            use_gpu = False
+        if use_gpu and not CPU_ONLY:
             from .cuda_native import native_cuda_available, native_cuda_diagnostic
             if not native_cuda_available():
                 raise RuntimeError(
@@ -666,13 +733,10 @@ class DICAnalysis:
 
         guess_u, guess_v = 0.0, 0.0
 
-        # Calibrate the texture threshold ONCE on the selected zero-strain frame. The old
-        # per-frame _compute_dynamic_mask recalibrated its scale and Otsu
-        # threshold on every image, so "enough texture to correlate" drifted
-        # frame to frame and the mask edge flickered -- see DynamicROI's
-        # docstring, which the GPU path already follows.
-        dyn_roi = self.make_dynamic_roi()
-        dyn_roi.calibrate(self.strain_reference_image())
+        if timeline is None:
+            dyn_roi = self._live_masks()
+            if dyn_roi is not None and dyn_roi.temporal:
+                dyn_roi.mask(0, ref)
 
         for i, def_path in enumerate(self.def_paths):
             if self._cancel[0]:
@@ -691,62 +755,31 @@ class DICAnalysis:
             # The CPU solver imports SciPy's interpolation/linear-algebra stack;
             # defer that sizeable runtime until analysis genuinely starts.
             from .rg_dic import run_rg_dic
+            source = mask
+            options = {}
+            if timeline is not None:
+                source = mask & timeline.mask(i)
+                options = dict(destination_mask=timeline.mask(i + 1),
+                               minimum_support=timeline.support)
             dic = run_rg_dic(
-                prev_image, cur, mask, self.params,
+                prev_image, cur, source, self.params, **options,
                 seed_xy=seed_xy, progress_cb=pair_cb, cancel_flag=self._cancel,
                 guess_u=guess_u, guess_v=guess_v,
             )
             elapsed = time.perf_counter() - t0
 
-            valid = _finite_measurement_mask(
-                dic.analyzed, dic.u, dic.v, dic.corr)
-
-            # This grid belongs to the immediately previous image, not frame 0.
-            # Sample the current dynamic mask at x+du,y+dv only. Accumulated
-            # material positions belong exclusively to strain transport and
-            # must never decide whether a fresh pairwise measurement survives.
-            frame_index = i + 1
-            dyn_roi.set_threshold_normalised(
-                self.dynamic_threshold_for_frame(frame_index))
-            d_mask = dyn_roi.mask(cur, reference_frame=False)
-            frame_override = self.dynamic_override_for_frame(frame_index)
-            valid = _dynamic_measurement_mask(
-                valid, d_mask, dic.u, dic.v,
-                include_mask=self.dynamic_include_mask,
-                exclude_mask=self.dynamic_exclude_mask,
-                frame_include_mask=frame_override.get("include"),
-                frame_exclude_mask=frame_override.get("exclude"),
-                replace_base=bool(frame_override.get("replace", False)))
-
-            _mask_invalid(valid, dic.u, dic.v, dic.du_dx, dic.du_dy,
-                          dic.dv_dx, dic.dv_dy, dic.corr)
+            valid = _finite_measurement_mask(dic.u, dic.v, dic.corr) & dic.analyzed
+            if timeline is None:
+                valid = self._apply_pair_roi(dyn_roi, i + 1, cur, valid, dic.u, dic.v)
+            else:
+                valid = _dynamic_measurement_mask(valid, options["destination_mask"], dic.u, dic.v)
 
             if valid.any():
                 guess_u = float(np.median(dic.u[valid]))
                 guess_v = float(np.median(dic.v[valid]))
 
-            u_out = _result_f32(np.where(valid, dic.u, np.nan))
-            v_out = _result_f32(np.where(valid, dic.v, np.nan))
-            gradients = (self._pair_displacement_gradients(u_out, v_out, valid)
-                         if postprocess else None)
-            indices = np.flatnonzero(valid.reshape(-1)).astype(np.uint32, copy=False)
-
-            result = PairResult(
-                image_path=def_path,
-                u=_compact_field(u_out, valid, indices),
-                v=_compact_field(v_out, valid, indices),
-                Exx=None, Exy=None, Eyy=None, Eeff=None,
-                du_dx=(None if gradients is None else
-                       _compact_field(gradients["du_dx"], valid, indices)),
-                du_dy=(None if gradients is None else
-                       _compact_field(gradients["du_dy"], valid, indices)),
-                dv_dx=(None if gradients is None else
-                       _compact_field(gradients["dv_dx"], valid, indices)),
-                dv_dy=(None if gradients is None else
-                       _compact_field(gradients["dv_dy"], valid, indices)),
-                corr=_compact_field(dic.corr, valid, indices),
-                valid=CompactMask(ref.shape, indices), elapsed=elapsed,
-            )
+            result = self._pack_correlation_result(
+                def_path, dic.u, dic.v, dic.corr, valid, elapsed, fit_gradients=postprocess)
             if result_cb is not None:
                 result_cb(i, result)
             if retain_results:
@@ -809,14 +842,13 @@ class DICAnalysis:
         actual_seed_x = int(gpu_solver.gx_flat[seed_idx])
         actual_seed_y = int(gpu_solver.gy_flat[seed_idx])
 
-        warm_start_active = False
         guess_u, guess_v = 0.0, 0.0
 
-        dyn_roi = self.make_dynamic_roi()
-        dyn_roi.calibrate(self.strain_reference_image())
+        dyn_roi = self._live_masks()
+        if dyn_roi is not None and dyn_roi.temporal:
+            dyn_roi.mask(0, self._ref_image)
 
-        H_img, W_img = self._ref_image.shape
-        self.H_ref, self.W_ref = H_img, W_img
+        self.H_ref, self.W_ref = self._ref_image.shape
 
         for i, def_path in enumerate(self.def_paths):
             if self._cancel[0]: break
@@ -827,37 +859,32 @@ class DICAnalysis:
 
             cur_image = _load_image(def_path)
 
-            if not warm_start_active:
+            if i == 0:
                 if progress_cb:
                     progress_cb(
                         0.90 * (i / n_frames) + (0.90 / n_frames) * 0.3,
                         f"[{i + 1}/{n_frames}] Native CUDA NCC seed search...")
 
-                if progress_cb:
                     progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.6, f"[{i + 1}/{n_frames}] Growing Wavefront...")
 
-                inc_u, inc_v, inc_du_dx, inc_du_dy, inc_dv_dx, inc_dv_dy, corr_f = gpu_solver.solve_frame(
+                fields = gpu_solver.solve_frame(
                     cur_image, seed_idx=seed_idx,
                     seed_guess=(guess_u, guess_v), warm_start=False
                 )
-                warm_start_active = True
 
             else:
                 if progress_cb:
                     progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.5, f"[{i + 1}/{n_frames}] Batched temporal tracking...")
 
-                inc_u, inc_v, inc_du_dx, inc_du_dy, inc_dv_dx, inc_dv_dy, corr_f = gpu_solver.solve_frame(
-                    cur_image, warm_start=True
-                )
+                fields = gpu_solver.solve_frame(cur_image, warm_start=True)
 
+            valid = _finite_measurement_mask(fields[0], fields[1], fields[6])
             recovery = str(getattr(
                 self.params, "hole_recovery", "neighbour")).lower()
             if recovery in ("neighbour", "ncc"):
                 max_passes = max(1, int(getattr(
                     self.params, "hole_recovery_passes", 3)))
-                accepted = int(np.count_nonzero(
-                    np.isfinite(inc_u) & np.isfinite(inc_v) &
-                    np.isfinite(corr_f)))
+                accepted = np.count_nonzero(valid)
                 for recovery_pass in range(max_passes):
                     if progress_cb:
                         label = ("neighbour seeds" if recovery == "neighbour"
@@ -866,43 +893,20 @@ class DICAnalysis:
                             0.90 * (i / n_frames) + (0.90 / n_frames) * 0.75,
                             f"[{i + 1}/{n_frames}] Hole recovery pass "
                             f"{recovery_pass + 1}/{max_passes} via {label}...")
-                    recovered = gpu_solver.recover_failed(
+                    fields = gpu_solver.recover_failed(
                         guess_u, guess_v, strategy=recovery)
-                    new_accepted = int(np.count_nonzero(
-                        np.isfinite(recovered[0]) & np.isfinite(recovered[1]) &
-                        np.isfinite(recovered[6])))
-                    (inc_u, inc_v, inc_du_dx, inc_du_dy, inc_dv_dx,
-                     inc_dv_dy, corr_f) = recovered
+                    valid = _finite_measurement_mask(fields[0], fields[1], fields[6])
+                    new_accepted = np.count_nonzero(valid)
                     if new_accepted <= accepted:
                         break
                     accepted = new_accepted
 
-            # Dynamic ROI rejection must happen BEFORE strain accumulation. In
-            # the old order, a subset that left the frame could contribute one
-            # huge affine increment permanently and was only hidden afterwards.
-            frame_index = i + 1
-            dyn_roi.set_threshold_normalised(
-                self.dynamic_threshold_for_frame(frame_index))
-            d_mask = dyn_roi.mask(cur_image, reference_frame=False)
-            frame_override = self.dynamic_override_for_frame(frame_index)
-            measurement_valid = _finite_measurement_mask(
-                np.ones(inc_u.shape, dtype=bool), inc_u, inc_v, corr_f)
-            measurement_valid = _dynamic_measurement_mask(
-                measurement_valid, d_mask, inc_u, inc_v,
-                include_mask=self.dynamic_include_mask,
-                exclude_mask=self.dynamic_exclude_mask,
-                frame_include_mask=frame_override.get("include"),
-                frame_exclude_mask=frame_override.get("exclude"),
-                replace_base=bool(frame_override.get("replace", False)))
-
-            _mask_invalid(measurement_valid, inc_u, inc_v, inc_du_dx,
-                          inc_du_dy, inc_dv_dx, inc_dv_dy, corr_f)
-
-            frame_valid = measurement_valid
+            inc_u, inc_v, corr_f = fields[0], fields[1], fields[6]
+            del fields  # Release native affine gradients before the spatial fit.
+            valid = self._apply_pair_roi(dyn_roi, i + 1, cur_image, valid, inc_u, inc_v)
 
             # Track seed displacement for NCC initial guess (incremental, small)
-            if (np.isfinite(inc_u[actual_seed_y, actual_seed_x]) and
-                    np.isfinite(inc_v[actual_seed_y, actual_seed_x])):
+            if valid[actual_seed_y, actual_seed_x]:
                 guess_u = float(inc_u[actual_seed_y, actual_seed_x])
                 guess_v = float(inc_v[actual_seed_y, actual_seed_x])
 
@@ -911,28 +915,8 @@ class DICAnalysis:
 
             elapsed = time.perf_counter() - t0
 
-            u_out = _result_f32(np.where(frame_valid, inc_u, np.nan))
-            v_out = _result_f32(np.where(frame_valid, inc_v, np.nan))
-            gradients = (self._pair_displacement_gradients(
-                u_out, v_out, frame_valid) if postprocess else None)
-            indices = np.flatnonzero(frame_valid.reshape(-1)).astype(
-                np.uint32, copy=False)
-            result = PairResult(
-                image_path=def_path,
-                u=_compact_field(u_out, frame_valid, indices),
-                v=_compact_field(v_out, frame_valid, indices),
-                Exx=None, Exy=None, Eyy=None, Eeff=None,
-                du_dx=(None if gradients is None else
-                       _compact_field(gradients["du_dx"], frame_valid, indices)),
-                du_dy=(None if gradients is None else
-                       _compact_field(gradients["du_dy"], frame_valid, indices)),
-                dv_dx=(None if gradients is None else
-                       _compact_field(gradients["dv_dx"], frame_valid, indices)),
-                dv_dy=(None if gradients is None else
-                       _compact_field(gradients["dv_dy"], frame_valid, indices)),
-                corr=_compact_field(corr_f, frame_valid, indices),
-                valid=CompactMask(self._ref_image.shape, indices), elapsed=elapsed,
-            )
+            result = self._pack_correlation_result(
+                def_path, inc_u, inc_v, corr_f, valid, elapsed, fit_gradients=postprocess)
             if result_cb is not None:
                 result_cb(i, result)
             if retain_results:
@@ -951,6 +935,31 @@ class DICAnalysis:
 
         if progress_cb:
             progress_cb(1.0, "Complete.")
+
+    def _apply_pair_roi(self, roi, frame_index: int, image: np.ndarray,
+                        valid: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Apply the current frame's texture and manual masks at displaced centres."""
+        if roi is None:
+            return valid
+        return _dynamic_measurement_mask(valid, roi.mask(frame_index, image), u, v)
+
+    def _pack_correlation_result(
+            self, path: str, u: np.ndarray, v: np.ndarray, corr: np.ndarray,
+            valid: np.ndarray, elapsed: float, *, fit_gradients: bool) -> PairResult:
+        indices = np.flatnonzero(valid).astype(np.uint32, copy=False)
+        u = _result_f32(np.where(valid, u, np.nan))
+        v = _result_f32(np.where(valid, v, np.nan))
+        result = PairResult(
+            image_path=path, u=CompactField.from_dense(u, indices=indices),
+            v=CompactField.from_dense(v, indices=indices),
+            corr=CompactField.from_dense(corr, indices=indices),
+            valid=CompactMask(valid.shape, indices), elapsed=elapsed,
+            Exx=None, Exy=None, Eyy=None, Eeff=None,
+            du_dx=None, du_dy=None, dv_dx=None, dv_dy=None)
+        if fit_gradients:
+            for name, values in self._pair_displacement_gradients(u, v, valid).items():
+                setattr(result, name, CompactField.from_dense(values, indices=indices))
+        return result
 
     def _pair_displacement_gradients(
             self, u: np.ndarray, v: np.ndarray,
@@ -997,7 +1006,7 @@ class DICAnalysis:
                        else np.flatnonzero(valid.reshape(-1)).astype(
                            np.uint32, copy=False))
             for name, values in gradients.items():
-                setattr(res, name, _compact_field(values, valid, indices))
+                setattr(res, name, CompactField.from_dense(values, indices=indices))
 
         self._compute_incremental_displacements()
 
@@ -2527,37 +2536,28 @@ class DICAnalysis:
                 length_units="pixels",
                 analysis_backend=getattr(self, "last_backend", "unknown"),
                 dynamic_roi=str(getattr(self.params, "dynamic_roi", "None")),
-                # NaN is the HDF5-safe sentinel for automatic/Otsu selection.
-                dynamic_roi_threshold=(
-                    np.nan if getattr(self.params, "dynamic_roi_threshold", None) is None
-                    else float(self.params.dynamic_roi_threshold)),
-                dynamic_roi_min_area_frac=float(getattr(
-                    self.params, "dynamic_roi_min_area_frac", 0.02)),
-                dynamic_roi_fill_holes=bool(getattr(
-                    self.params, "dynamic_roi_fill_holes", True)),
-                dynamic_roi_hysteresis=bool(getattr(
-                    self.params, "dynamic_roi_hysteresis", False)),
                 hole_recovery=str(getattr(
                     self.params, "hole_recovery", "neighbour")),
                 hole_recovery_passes=int(getattr(
                     self.params, "hole_recovery_passes", 3)),
+                dynamic_roi_selection=json.dumps(getattr(self, "dynamic_selection", {})),
                 dynamic_roi_override_semantics="pairwise_image_space",
             ))
 
-            # 2. Save the ROI Mask (CRITICAL FIX)
-            if self._roi_mask is not None:
-                f.create_dataset(
-                    "roi_mask",
-                    data=self._roi_mask.astype(bool),
-                    compression="gzip",
-                    compression_opts=4
-                )
-            if getattr(self, "_strain_origin_mask", None) is not None:
-                f.create_dataset(
-                    "strain_origin_mask",
-                    data=np.asarray(self._strain_origin_mask, dtype=bool),
-                    compression="gzip", compression_opts=4)
+            from .roi_layers import starts_with_static_roi
+            f.attrs["dynamic_static_base"] = starts_with_static_roi(self)
+            from .roi_timeline import save_layers
+            if self.params.dynamic_roi not in ("Layers", "None", None):
+                from .roi_layers import resolved_layers
+                save_layers(f, resolved_layers(self, self._roi_mask.shape))
+                f.attrs["dynamic_roi"] = "Layers"
+            else:
+                save_layers(f, getattr(self, "fixed_layers", []))
+            if self.approved_masks is not None:
+                self.approved_masks.save(f)
             for name, mask in (
+                    ("roi_mask", self._roi_mask),
+                    ("strain_origin_mask", getattr(self, "_strain_origin_mask", None)),
                     ("dynamic_include_mask", getattr(self, "dynamic_include_mask", None)),
                     ("dynamic_exclude_mask", getattr(self, "dynamic_exclude_mask", None))):
                 if mask is not None:
@@ -2664,6 +2664,7 @@ class DICAnalysis:
         report(0.0, "Opening HDF5 session…")
         self._release_loaded_hdf5()
         self.results.clear()
+        self.approved_masks = None
         self.def_paths.clear()
         self.temporal_results = None
         self.temporal_pairs = []
@@ -2719,19 +2720,6 @@ class DICAnalysis:
 
             self.last_backend = _attr_text("analysis_backend", "unknown")
             if "dynamic_roi" in f.attrs:
-                self.params.dynamic_roi = _attr_text("dynamic_roi", "None")
-                threshold = float(f.attrs.get("dynamic_roi_threshold", np.nan))
-                self.params.dynamic_roi_threshold = (
-                    None if not np.isfinite(threshold) else threshold)
-                self.params.dynamic_roi_min_area_frac = float(f.attrs.get(
-                    "dynamic_roi_min_area_frac",
-                    getattr(self.params, "dynamic_roi_min_area_frac", 0.02)))
-                self.params.dynamic_roi_fill_holes = bool(f.attrs.get(
-                    "dynamic_roi_fill_holes",
-                    getattr(self.params, "dynamic_roi_fill_holes", True)))
-                self.params.dynamic_roi_hysteresis = bool(f.attrs.get(
-                    "dynamic_roi_hysteresis",
-                    getattr(self.params, "dynamic_roi_hysteresis", False)))
                 self.params.hole_recovery = _attr_text(
                     "hole_recovery",
                     getattr(self.params, "hole_recovery", "neighbour"))
@@ -2744,43 +2732,9 @@ class DICAnalysis:
                 mpp if mpp > 0 else None,
                 str(f.attrs.get("display_unit", "mm")))
 
-            # 2. Restore the ROI Mask (CRITICAL FIX)
             report(0.08, "Restoring ROI and calibration…")
-            if "roi_mask" in f:
-                self._roi_mask = f["roi_mask"][:].astype(bool)
-            else:
-                self._roi_mask = None
-            self._strain_origin_mask = (
-                f["strain_origin_mask"][:].astype(bool)
-                if "strain_origin_mask" in f else None)
-            self.dynamic_include_mask = (
-                f["dynamic_include_mask"][:].astype(bool)
-                if "dynamic_include_mask" in f else None)
-            self.dynamic_exclude_mask = (
-                f["dynamic_exclude_mask"][:].astype(bool)
-                if "dynamic_exclude_mask" in f else None)
-            for name in ("dynamic_frame_overrides", "dynamic_future_overrides"):
-                if name not in f:
-                    continue
-                overrides = getattr(self, name)
-                for key, group in f[name].items():
-                    try:
-                        frame_index = int(key.rsplit("_", 1)[-1])
-                    except (TypeError, ValueError):
-                        continue
-                    entry: dict[str, object] = {}
-                    if (name == "dynamic_future_overrides" and
-                            bool(group.attrs.get("reset", False))):
-                        entry["reset"] = True
-                    if "threshold" in group.attrs:
-                        entry["threshold"] = float(group.attrs["threshold"])
-                    if "replace" in group.attrs:
-                        entry["replace"] = bool(group.attrs["replace"])
-                    for channel in ("include", "exclude"):
-                        if channel in group:
-                            entry[channel] = group[channel][:].astype(bool)
-                    if entry:
-                        overrides[frame_index] = entry
+
+            self.restore_roi_setup(f)
 
             # 3. Restore Frame Data
             n_frames = len(frame_keys)
@@ -2794,18 +2748,18 @@ class DICAnalysis:
 
                 if result_schema >= 5 and "valid_indices" in g:
                     shape = tuple(int(v) for v in g.attrs["field_shape"])
+                    indices = {
+                        prefix: g[f"{prefix}_indices"][:].astype(np.uint32, copy=False)
+                        for prefix in ("valid", "rate", "strain")
+                    }
 
                     def compact_saved(name: str, prefix: str) -> CompactField:
-                        indices = g[f"{prefix}_indices"][:].astype(
-                            np.uint32, copy=False)
-                        values = (g[name][:].astype(np.float32, copy=False)
-                                  if name in g else np.zeros(0, np.float32))
-                        return CompactField(shape, indices[:values.size], values)
+                        values = g[name][:] if name in g else np.empty(0, np.float32)
+                        return CompactField(shape, indices[prefix][:values.size], values)
 
                     u = compact_saved("u", "valid")
                     v = compact_saved("v", "valid")
-                    valid_indices = g["valid_indices"][:].astype(
-                        np.uint32, copy=False)
+                    valid_indices = indices["valid"]
                     mag = CompactField(
                         shape, valid_indices,
                         np.hypot(u.values, v.values).astype(np.float32, copy=False))
@@ -3093,10 +3047,6 @@ class DICAnalysis:
                 "search_radius": self.params.search_radius,
                 "rescue_radius": getattr(self.params, "rescue_radius", 12),
                 "dynamic_roi": getattr(self.params, "dynamic_roi", "None"),
-                "dynamic_roi_threshold": getattr(self.params, "dynamic_roi_threshold", None),
-                "dynamic_roi_min_area_frac": getattr(self.params, "dynamic_roi_min_area_frac", 0.02),
-                "dynamic_roi_fill_holes": getattr(self.params, "dynamic_roi_fill_holes", True),
-                "dynamic_roi_hysteresis": getattr(self.params, "dynamic_roi_hysteresis", False),
                 "hole_recovery": getattr(self.params, "hole_recovery", "neighbour"),
                 "hole_recovery_passes": getattr(self.params, "hole_recovery_passes", 3),
                 "calibration": self.calibration.to_dict(),
@@ -3134,244 +3084,26 @@ class DICAnalysis:
 
 def _load_image(path: str) -> np.ndarray:
     if _HAVE_CV2:
-        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE | cv2.IMREAD_ANYDEPTH)
         if img is None:
             raise IOError(f"Cannot read: {path}")
-        mx = float(np.iinfo(img.dtype).max) if img.dtype.kind == "u" else 1.0
-        # Source greyscale contains at most 16 useful bits. float32 represents
-        # every normalised input level exactly enough for display and halves
-        # the resident reference/preview image. Solvers promote to float64 at
-        # their numerical boundary.
-        return img.astype(np.float32) / np.float32(mx)
     elif _HAVE_PIL:
-        return (np.asarray(PILImage.open(path).convert("L"), np.float32) /
-                np.float32(255.0))
+        with PILImage.open(path) as source:
+            if source.mode.startswith("I;16") or source.mode in ("I", "F", "L"):
+                img = np.asarray(source)
+                if source.format == "PNG" and source.mode == "I":
+                    img = img.astype(np.uint16)
+            else:
+                img = np.asarray(source.convert("L"))
     else:
         raise ImportError("Install opencv-python or Pillow.")
-
-class DynamicROI:
-    """
-    Texture-based dynamic ROI with a STATIONARY decision rule.
-
-    The previous implementation recomputed both the normalisation and an Otsu
-    threshold from every individual frame. Two consequences:
-
-      * per-frame max normalisation meant one specular flash or the tool edge
-        rescaled the whole metric, moving every pixel relative to the threshold;
-      * per-frame Otsu moved the threshold itself as the scene evolved.
-
-    Together they make the ROI boundary jitter frame to frame, which is what
-    produces a ragged, frame-varying mask edge and inconsistent pair coverage.
-
-    Here the scale and threshold are calibrated ONCE from the selected zero-strain frame and
-    then held fixed, so "enough texture to correlate" means the same thing in
-    frame 500 as in frame 1.
-    """
-
-    def __init__(self, method: str, keep_min_area_frac: float = 0.02,
-                 threshold: Optional[float] = None,
-                 include_mask: Optional[np.ndarray] = None,
-                 exclude_mask: Optional[np.ndarray] = None,
-                 roi_mask: Optional[np.ndarray] = None,
-                 fill_holes: bool = True,
-                 hysteresis: float = 0.0):
-        self.method = method
-        self.keep_min_area_frac = keep_min_area_frac
-        # Fill regions that the texture metric rejected but which are completely
-        # enclosed by kept material. A hole in the middle of valid material is
-        # almost always a local dropout -- a glare spot, a patch where the
-        # speckle is momentarily washed out -- not an absence of specimen, and
-        # leaving it out fragments the field for no physical reason. Morphological
-        # closing alone only ever fixed holes smaller than its kernel.
-        self.fill_holes = bool(fill_holes)
-        # The static ROI the operator drew. The dynamic mask REFINES that region
-        # rather than competing with it: nothing outside it is ever kept, and --
-        # just as importantly -- the threshold is calibrated only from pixels
-        # inside it. Calibrating over the whole frame let background and tooling
-        # dominate the statistics, so the threshold that came back described the
-        # scene rather than the specimen.
-        self.roi_mask = None if roi_mask is None else roi_mask.astype(bool)
-        # Normalised texture threshold in [0, 1]. None means "pick it with Otsu
-        # on the selected calibration frame", which stays the
-        # default; the dynamic-ROI editor sets it explicitly when the user
-        # drags the slider.
-        self.threshold = threshold
-        # A small Schmitt-trigger band stops borderline texture pixels from
-        # alternating in/out on successive frames. It does not smooth geometry
-        # or prevent a real scene change from moving the boundary.
-        self.hysteresis = max(0.0, float(hysteresis))
-        self._previous_mask: Optional[np.ndarray] = None
-        # Hard user overrides in image coordinates. During a pair they are
-        # sampled at displaced subset centres, exactly like the texture mask.
-        self.include_mask = include_mask
-        self.exclude_mask = exclude_mask
-        self.scale = None
-        self.thresh = None
-        self.auto_thresh = None
-        self.enabled = method not in ("None", None) and _HAVE_CV2
-        if method not in ("None", None) and not _HAVE_CV2:
-            print("[Warning] cv2 not available for dynamic ROI. Ignoring.")
-
-    def _metric(self, img: np.ndarray) -> Optional[np.ndarray]:
-        # Dynamic ROI is a display/eligibility classifier, not the sub-pixel
-        # solver. float32 halves its several full-frame blur/Sobel temporaries
-        # and is amply precise for the final 8-bit threshold metric.
-        work = np.asarray(img, dtype=np.float32)
-        if self.method == "Contrast":
-            mean = cv2.blur(work, (9, 9))
-            var = cv2.blur(work ** 2, (9, 9)) - mean ** 2
-            return np.sqrt(np.maximum(var, 0))
-        if self.method == "Edge Detection":
-            gxx = cv2.Sobel(work, cv2.CV_32F, 1, 0, ksize=3)
-            gyy = cv2.Sobel(work, cv2.CV_32F, 0, 1, ksize=3)
-            return np.sqrt(gxx ** 2 + gyy ** 2)
-        if self.method == "Hybrid":
-            mean = cv2.blur(work, (9, 9))
-            var = cv2.blur(work ** 2, (9, 9)) - mean ** 2
-            std = np.sqrt(np.maximum(var, 0))
-            gxx = cv2.Sobel(work, cv2.CV_32F, 1, 0, ksize=3)
-            gyy = cv2.Sobel(work, cv2.CV_32F, 0, 1, ksize=3)
-            grad = np.sqrt(gxx ** 2 + gyy ** 2)
-            # Put both terms on a comparable footing before adding them; the raw
-            # sum was dominated by the unnormalised Sobel response.
-            sd = std / max(std.std(), 1e-12)
-            gd = grad / max(grad.std(), 1e-12)
-            return sd + gd
-        return None
-
-    def calibrate(self, ref_image: np.ndarray) -> None:
-        if not self.enabled:
-            return
-        m = self._metric(ref_image)
-        if m is None:
-            self.enabled = False
-            return
-        # Scale and Otsu threshold from ROI pixels only -- see roi_mask above.
-        sel = m[self.roi_mask] if (self.roi_mask is not None and self.roi_mask.any()) else m
-        self.scale = float(np.percentile(sel, 99.0)) or 1.0
-        m8 = self._metric8(ref_image, m)
-        sel8 = m8[self.roi_mask] if (self.roi_mask is not None and self.roi_mask.any()) else m8
-        thr, _ = cv2.threshold(sel8.reshape(-1, 1), 0, 255,
-                               cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        self.auto_thresh = float(thr)
-        self.set_threshold_normalised(self.threshold)
-        self._previous_mask = None
-
-    def set_threshold_normalised(self, threshold: Optional[float]) -> None:
-        """Select the threshold for the next frame without recalibrating scale."""
-        self.threshold = threshold
-        self.thresh = (self.auto_thresh if threshold is None
-                       else float(np.clip(threshold, 0.0, 1.0)) * 255.0)
-
-    def _metric8(self, img: np.ndarray, m: Optional[np.ndarray] = None):
-        """Texture metric rescaled to uint8 against the calibrated scale."""
-        if m is None:
-            m = self._metric(img)
-        if m is None:
-            return None
-        s = self.scale if self.scale else (float(np.percentile(m, 99.0)) or 1.0)
-        m8 = np.clip(m / s * 255.0, 0, 255).astype(np.uint8)
-        return cv2.GaussianBlur(m8, (5, 5), 0)
-
-    def auto_threshold_normalised(self) -> Optional[float]:
-        return None if self.auto_thresh is None else self.auto_thresh / 255.0
-
-    def mask(self, cur_image: np.ndarray,
-             reference_frame: bool = False) -> Optional[np.ndarray]:
-        """Return the texture mask in the coordinate system of ``cur_image``.
-
-        ``roi_mask`` and manual overrides are image-space regions. During
-        analysis, the unconstrained current-frame texture mask and all
-        overrides are sampled at each previous-frame subset centre plus that
-        pair's displacement by :func:`_dynamic_measurement_mask`.
-        """
-        if not self.enabled:
-            return None
-        if self.thresh is None:
-            self.calibrate(cur_image)
-        m8 = self._metric8(cur_image)
-        if m8 is None:
-            return None
-        if (not reference_frame and self._previous_mask is not None and
-                self._previous_mask.shape == m8.shape and self.hysteresis > 0.0):
-            band = self.hysteresis * 255.0
-            # Previously kept pixels use the lower exit threshold; previously
-            # rejected pixels use the upper entry threshold.
-            mask = np.where(
-                self._previous_mask,
-                m8 >= max(0.0, self.thresh - band),
-                m8 >= min(255.0, self.thresh + band),
-            ).astype(np.uint8) * 255
-        else:
-            mask = (m8 >= self.thresh).astype(np.uint8) * 255
-
-        # Overrides participate directly in the dense setup preview. During a
-        # pair they are sampled at displaced current-frame centres by
-        # _dynamic_measurement_mask.
-        if reference_frame:
-            if self.exclude_mask is not None:
-                mask[self.exclude_mask] = 0
-            if self.include_mask is not None:
-                mask[self.include_mask] = 255
-
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-
-        # Keep every sufficiently large connected region, not just the largest.
-        # In machining the chip and the workpiece are separate bodies (and the
-        # tool splits the field); keeping only the largest contour discards one
-        # of them outright, and which one is "largest" can flip between frames.
-        n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-        if n_lab <= 1:
-            out = mask > 0
-        else:
-            areas = stats[1:, cv2.CC_STAT_AREA]
-            min_area = self.keep_min_area_frac * float(areas.max())
-            keep = np.zeros(n_lab, bool)
-            keep[1:] = areas >= min_area
-            out = keep[labels]
-
-        # The setup preview is clipped to the analysis ROI. Current-frame masks
-        # stay in current image coordinates and are sampled after one pair's
-        # displacement.
-        if reference_frame and self.roi_mask is not None:
-            out = out & self.roi_mask
-
-        # Contour fill: anything fully surrounded by kept material becomes kept.
-        # Unlike the morphological close above, this has no size limit -- a hole
-        # is filled because it is enclosed, not because it is small.
-        if self.fill_holes and out.any():
-            from scipy.ndimage import binary_fill_holes
-            out = binary_fill_holes(out)
-            if reference_frame and self.roi_mask is not None:
-                out = out & self.roi_mask
-
-        # Re-apply the operator's decisions LAST. Setting them before morphology
-        # was not enough to make them stick, and both were being partly undone:
-        #
-        #   * closing is a dilate-then-erode, so it grew neighbouring kept
-        #     material back over the edge of an excluded region;
-        #   * component pruning deleted a force-included patch whenever it was
-        #     smaller than keep_min_area_frac of the largest region -- measured
-        #     at 0 of 900 px surviving, i.e. include did nothing at all.
-        #
-        # Doing it here also means an explicit Exclude beats the hole fill, which
-        # is the escape hatch when an enclosed gap is a genuine void rather than
-        # a texture dropout. Precedence: include > exclude > fill > metric.
-        if reference_frame:
-            if self.exclude_mask is not None:
-                out = out & ~self.exclude_mask
-            if self.include_mask is not None:
-                out = out | self.include_mask
-                if self.roi_mask is not None:
-                    out = out & self.roi_mask
-        else:
-            self._previous_mask = out.copy()
-        return out
+    scale = np.iinfo(img.dtype).max if img.dtype.kind in "ui" else 1.0
+    return img.astype(np.float32) / np.float32(scale)
 
 
-# The old _compute_dynamic_mask() wrapper is gone. It recalibrated scale and
-# threshold on whichever frame it was handed, which is precisely the per-frame
-# drift DynamicROI exists to avoid, and it had no way to receive the static ROI
-# or the operator's include/exclude regions. Build the object through
-# DICAnalysis.make_dynamic_roi() and calibrate it once on the selected frame.
+def _load_lab(path: str) -> np.ndarray:
+    bgr = cv2.imread(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
+    if bgr is None:
+        raise IOError(f"Cannot read colour data: {path}")
+    scale = np.iinfo(bgr.dtype).max if bgr.dtype.kind == "u" else 1.0
+    return cv2.cvtColor(bgr.astype(np.float32) / np.float32(scale), cv2.COLOR_BGR2LAB)

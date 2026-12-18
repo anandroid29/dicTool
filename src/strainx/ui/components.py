@@ -35,7 +35,7 @@ class FooterButton(QPushButton):
                 color: #ffffff;
                 font-weight: bold;
                 font-size: 14px;
-                padding: 8px 28px;
+                padding: 4px 12px;
                 border-radius:3px;
                 border: 1px solid {C_ACCENT_D};
             }}

@@ -367,7 +367,7 @@ def test_results_pair_sequence_keeps_timeline_and_restores_single_frame():
 
     page._slider.setValue(1)
     page._scrub_timer.stop()
-    page._render_scrubbed_frame()
+    page._scrub_timer.timeout.emit()
 
     assert page._slider.isEnabled()
     assert page._play_btn.isEnabled()

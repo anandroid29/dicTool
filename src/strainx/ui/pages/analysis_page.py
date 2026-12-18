@@ -19,18 +19,10 @@ from PyQt6.QtWidgets import (
     QPushButton, QProgressBar, QFrame, QSizePolicy, QPlainTextEdit,
 )
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_DANGER, C_SUCCESS, C_SURFACE, C_TEXT, C_TEXT2
-
-_C_ACCENT = C_ACCENT
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_DANGER = C_DANGER
-_C_SUCCESS = C_SUCCESS
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
+from strainx.ui.theme import (
+    C_ACCENT, C_BORDER, C_CARD, C_DANGER, C_SUCCESS,
+    C_SURFACE, C_TEXT, C_TEXT2,
+)
 
 
 if TYPE_CHECKING:
@@ -78,13 +70,13 @@ class AnalysisPage(QWidget):
         top.setObjectName("analysisTopBar")
         top.setFixedHeight(52)
         top.setStyleSheet(
-            f"QWidget#analysisTopBar{{background:{_C_SURFACE};"
-            f"border-bottom:1px solid {_C_BORDER};}}")
+            f"QWidget#analysisTopBar{{background:{C_SURFACE};"
+            f"border-bottom:1px solid {C_BORDER};}}")
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
 
         self._title = QLabel("Step 5  ·  Running analysis")
-        self._title.setStyleSheet(f"color:{_C_TEXT}; font-size:13px; font-weight:600;")
+        self._title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
         top_lay.addWidget(self._title)
         top_lay.addStretch()
         root.addWidget(top)
@@ -103,8 +95,8 @@ class AnalysisPage(QWidget):
         self._preview_lbl.setSizePolicy(QSizePolicy.Policy.Expanding,
                                         QSizePolicy.Policy.Expanding)
         self._preview_lbl.setStyleSheet(
-            f"background:{_C_CARD}; border:1px solid {_C_BORDER}; "
-            f"border-radius:3px; color:{_C_TEXT2}; font-size:13px;"
+            f"background:{C_CARD}; border:1px solid {C_BORDER}; "
+            f"border-radius:3px; color:{C_TEXT2}; font-size:13px;"
         )
         self._preview_lbl.setText("Preparing…")
         body_lay.addWidget(self._preview_lbl, 1)
@@ -115,7 +107,7 @@ class AnalysisPage(QWidget):
         # A single overall progress indicator. Showing overall and active-case
         # bars together was ambiguous during ordinary analysis, where both
         # represented the same work.
-        self._process_pbar = self._make_progress_bar(_C_ACCENT)
+        self._process_pbar = self._make_progress_bar(C_ACCENT)
         body_lay.setSpacing(18)
         body_lay.addWidget(self._process_pbar)
 
@@ -130,14 +122,14 @@ class AnalysisPage(QWidget):
         self._log.setFixedHeight(150)
         self._log.setVisible(False)
         self._log.setStyleSheet(
-            f"QPlainTextEdit {{ background:{_C_CARD}; color:{_C_TEXT2}; "
-            f"border:1px solid {_C_BORDER}; border-radius:3px; "
+            f"QPlainTextEdit {{ background:{C_CARD}; color:{C_TEXT2}; "
+            f"border:1px solid {C_BORDER}; border-radius:3px; "
             "font-family:Consolas,monospace; font-size:10px; padding:5px; }}")
         body_lay.addWidget(self._log)
 
         # Status text
         self._status_lbl = QLabel("Initialising…")
-        self._status_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:12px;")
+        self._status_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:12px;")
         self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body_lay.addWidget(self._status_lbl)
 
@@ -160,8 +152,8 @@ class AnalysisPage(QWidget):
         footer.setObjectName("analysisFooter")
         footer.setFixedHeight(58)
         footer.setStyleSheet(
-            f"QWidget#analysisFooter{{background:{_C_SURFACE};"
-            f"border-top:1px solid {_C_BORDER};}}")
+            f"QWidget#analysisFooter{{background:{C_SURFACE};"
+            f"border-top:1px solid {C_BORDER};}}")
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(20, 0, 20, 0)
         foot_lay.addStretch()
@@ -261,14 +253,25 @@ class AnalysisPage(QWidget):
         if stop_file.exists():
             stop_file.unlink()
 
-        repo = Path(__file__).resolve().parents[4]
         ranges = self._wizard.parametric_ranges
 
         def encode(values) -> str:
             return ":".join(str(int(value)) for value in values)
 
-        command = [
-            sys.executable, str(repo / "scripts" / "run_parameter_sweep.py"),
+        environment = os.environ.copy()
+        environment["PYTHONIOENCODING"] = "utf-8"
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "--parameter-sweep"]
+            cwd = output
+            # Let the worker finish even if the app closes during a checkpoint.
+            environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        else:
+            cwd = Path(__file__).resolve().parents[4]
+            command = [sys.executable, str(cwd / "scripts" / "run_parameter_sweep.py")]
+            environment["PYTHONPATH"] = (
+                str(cwd / "src") + os.pathsep + environment.get("PYTHONPATH", ""))
+
+        command.extend([
             "--source", str(source), "--output", str(output),
             "--backend", "gpu" if use_gpu else "cpu",
             "--radii", encode(ranges["subset_radius"]),
@@ -276,15 +279,11 @@ class AnalysisPage(QWidget):
             "--strain-windows", encode(ranges["strain_window"]),
             "--temporal-spans", encode(ranges.get("temporal_span", (1, 1, 1))),
             "--stop-file", str(stop_file),
-        ]
+        ])
         if getattr(self._wizard, "parametric_precompute_temporal", False):
             command.append("--precompute-temporal")
-        environment = os.environ.copy()
-        source_dir = str(repo / "src")
-        environment["PYTHONPATH"] = source_dir + os.pathsep + environment.get(
-            "PYTHONPATH", "")
         process = subprocess.Popen(
-            command, cwd=str(repo), env=environment,
+            command, cwd=str(cwd), env=environment,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -424,7 +423,7 @@ class AnalysisPage(QWidget):
         bar.setFixedHeight(10)
         bar.setTextVisible(False)
         bar.setStyleSheet(
-            f"QProgressBar {{ background:{_C_CARD}; border:0; border-radius:3px; }}"
+            f"QProgressBar {{ background:{C_CARD}; border:0; border-radius:3px; }}"
             f"QProgressBar::chunk {{ background:{color}; border-radius:3px; }}")
         return bar
 
@@ -585,14 +584,14 @@ class AnalysisPage(QWidget):
                 f"Parameter sweep ready - {n} correlation checkpoint"
                 f"{'s' if n != 1 else ''} available.")
             self._status_lbl.setStyleSheet(
-                f"color:{_C_SUCCESS}; font-size:13px; font-weight:600;")
+                f"color:{C_SUCCESS}; font-size:13px; font-weight:600;")
             self._wizard.go_parametric_results()
             return
         n = len(self._wizard.analysis.results)
         self._status_lbl.setText(
             f"Analysis complete - {n} frame{'s' if n != 1 else ''} processed."
         )
-        self._status_lbl.setStyleSheet(f"color:{_C_SUCCESS}; font-size:13px; font-weight:600;")
+        self._status_lbl.setStyleSheet(f"color:{C_SUCCESS}; font-size:13px; font-weight:600;")
         # This method is called only by the GUI-owned poll timer after the
         # native worker has stopped; navigation is therefore safe and immediate.
         self._wizard.go_results()
@@ -602,7 +601,7 @@ class AnalysisPage(QWidget):
         self._timer.stop()
         self._cancel_btn.setEnabled(False)
         self._status_lbl.setText(f"Error: {msg}")
-        self._status_lbl.setStyleSheet(f"color:{_C_DANGER}; font-size:12px;")
+        self._status_lbl.setStyleSheet(f"color:{C_DANGER}; font-size:12px;")
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(self, "Analysis failed", msg)
 
@@ -658,8 +657,8 @@ def _stat_label(title: str, value: str) -> QWidget:
     w.setObjectName("analysisStatCard")
     w.setFixedSize(150, 74)
     w.setStyleSheet(
-        f"QWidget#analysisStatCard{{background:{_C_CARD};"
-        f"border:1px solid {_C_BORDER};border-radius:3px;"
+        f"QWidget#analysisStatCard{{background:{C_CARD};"
+        f"border:1px solid {C_BORDER};border-radius:3px;"
         "}"
     )
     lay = QVBoxLayout(w)
@@ -669,7 +668,7 @@ def _stat_label(title: str, value: str) -> QWidget:
     t = QLabel(title.upper())
     t.setObjectName("title")
     t.setStyleSheet(
-        f"color:{_C_TEXT2}; font-size:9px; font-weight:700; "
+        f"color:{C_TEXT2}; font-size:9px; font-weight:700; "
         f"letter-spacing:0.8px; background:transparent; border:none;"
     )
     t.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -678,7 +677,7 @@ def _stat_label(title: str, value: str) -> QWidget:
     v = QLabel(value)
     v.setObjectName("value")
     v.setStyleSheet(
-        f"color:{_C_TEXT}; font-size:20px; font-weight:700; "
+        f"color:{C_TEXT}; font-size:20px; font-weight:700; "
         f"font-family:'Fira Code','JetBrains Mono',monospace; "
         f"background:transparent; border:none;"
     )

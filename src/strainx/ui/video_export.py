@@ -248,7 +248,8 @@ class ViewRenderer:
     # -- rendering --------------------------------------------------------
     def render_panel(self, idx: int, spec: R.PanelSpec) -> np.ndarray:
         ref = self.analysis.reference_image
-        deformed = self._deformed(idx)
+        deformed = (self._deformed(idx)
+                    if spec.background == "Deformed frame" or ref is None else None)
         shape = (deformed if deformed is not None else ref).shape[:2]
 
         rgb, _alpha = R._background_rgb(spec, deformed, ref, shape)

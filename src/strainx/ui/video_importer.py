@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import os
 import tempfile
-from typing import List, Optional, Tuple, TYPE_CHECKING
+from typing import List, Optional, TYPE_CHECKING
 
 import numpy as np
 from PyQt6.QtCore import (
-    Qt, QObject, QThread, pyqtSignal, pyqtSlot, QTimer,
+    Qt, QObject, QThread, pyqtSignal, pyqtSlot,
 )
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
@@ -89,16 +89,13 @@ class ExtractionWorker(QObject):
                 break
             current_frame += 1
 
-            if self._grayscale:
-                if frame.ndim == 3:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            else:
-                if frame.ndim == 3:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
+            if self._grayscale and frame.ndim == 3:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             fname = os.path.join(self._out_dir, f"frame_{idx:06d}.png")
-            cv2.imwrite(fname, frame if self._grayscale else
-                        cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            if not cv2.imwrite(fname, frame):
+                cap.release()
+                self.error.emit(f"Could not save frame {idx} to {fname}")
+                return
             paths.append(fname)
             done += 1
             self.progress.emit(done, total)
@@ -215,7 +212,6 @@ class VideoImporterDialog(QDialog):
         self.start_dir = start_dir if start_dir and os.path.isdir(start_dir) else os.path.expanduser("~")
         self._video_path: Optional[str] = None
         self._cap:        Optional['cv2.VideoCapture'] = None
-        self._total_frames: int = 0
         # Playback rate stored in the container. For a high-speed camera this
         # is NOT the rate the frames were captured at -- a 2000 Hz recording is
         # routinely written out as a 50 fps file for normal-speed viewing.
@@ -361,7 +357,7 @@ class VideoImporterDialog(QDialog):
         scrub_row.addWidget(scrub_lbl)
         self._preview_slider = QSlider(Qt.Orientation.Horizontal)
         self._preview_slider.setEnabled(False)
-        self._preview_slider.valueChanged.connect(self._on_preview_slider)
+        self._preview_slider.valueChanged.connect(self._show_frame)
         scrub_row.addWidget(self._preview_slider, 1)
         self._preview_frame_lbl = QLabel("—")
         self._preview_frame_lbl.setStyleSheet(
@@ -447,8 +443,8 @@ class VideoImporterDialog(QDialog):
         out_row.addWidget(btn_out)
         olay.addLayout(out_row)
 
-        self._gray_check = QCheckBox("Convert to greyscale (recommended for DIC)")
-        self._gray_check.setChecked(True)
+        self._gray_check = QCheckBox("Save greyscale frames (discards colour for ROI selection)")
+        self._gray_check.setChecked(False)
         olay.addWidget(self._gray_check)
 
         root.addWidget(ogrp)
@@ -521,7 +517,6 @@ class VideoImporterDialog(QDialog):
             self._cap.release()
         self._cap           = cap
         self._video_path    = path
-        self._total_frames  = total
         self._fps           = fps
 
         self._file_edit.setText(os.path.basename(path))
@@ -576,9 +571,6 @@ class VideoImporterDialog(QDialog):
     # ------------------------------------------------------------------
     # Slots
     # ------------------------------------------------------------------
-
-    def _on_preview_slider(self, val: int) -> None:
-        self._show_frame(val)
 
     def _update_count_label(self) -> None:
         s = self._start_spin.value()

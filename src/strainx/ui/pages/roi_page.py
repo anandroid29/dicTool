@@ -4,11 +4,11 @@ roi_page.py — Step 2: Define region of interest on full-screen canvas.
 from __future__ import annotations
 from typing import TYPE_CHECKING
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QFrame, QToolButton, QButtonGroup,
+    QPushButton, QToolButton, QButtonGroup,
     QSizePolicy, QFileDialog, QMessageBox, QComboBox,
     QSpinBox,
 )
@@ -19,19 +19,10 @@ if TYPE_CHECKING:
 
 from strainx.ui.image_canvas import ImageCanvas, ROITool
 
-# Palette comes from the single source of truth in theme.py. These were
-# duplicated literals, which is why re-theming previously left pages behind.
-from strainx.ui.theme import C_ACCENT, C_BG, C_BORDER, C_CARD, C_SUCCESS, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
-
-_C_ACCENT = C_ACCENT
-_C_BG = C_BG
-_C_BORDER = C_BORDER
-_C_CARD = C_CARD
-_C_SUCCESS = C_SUCCESS
-_C_SURFACE = C_SURFACE
-_C_TEXT = C_TEXT
-_C_TEXT2 = C_TEXT2
-_C_TEXT3 = C_TEXT3
+from strainx.ui.theme import (
+    C_ACCENT, C_BORDER, C_CARD, C_SUCCESS, C_SURFACE,
+    C_TEXT, C_TEXT2, C_TEXT3,
+)
 
 
 
@@ -43,11 +34,11 @@ def _tool_btn(icon: str, tip: str) -> QToolButton:
     btn.setCheckable(True)
     btn.setFixedSize(44, 44)
     btn.setStyleSheet(
-        f"QToolButton {{ background:{_C_CARD}; color:{_C_TEXT2}; "
-        f"border:1px solid {_C_BORDER}; border-radius:3px; font-size:18px; }} "
-        f"QToolButton:hover {{ background:{_C_BORDER}; color:{_C_TEXT}; }} "
-        f"QToolButton:checked {{ background:{_C_ACCENT}; color:#fff; "
-        f"border-color:{_C_ACCENT}; }} "
+        f"QToolButton {{ background:{C_CARD}; color:{C_TEXT2}; "
+        f"border:1px solid {C_BORDER}; border-radius:3px; font-size:18px; }} "
+        f"QToolButton:hover {{ background:{C_BORDER}; color:{C_TEXT}; }} "
+        f"QToolButton:checked {{ background:{C_ACCENT}; color:#fff; "
+        f"border-color:{C_ACCENT}; }} "
     )
     return btn
 
@@ -71,8 +62,8 @@ class ROIPage(QWidget):
         top.setObjectName("roiTopBar")
         top.setFixedHeight(52)
         top.setStyleSheet(
-            f"QWidget#roiTopBar{{background:{_C_SURFACE};"
-            f"border-bottom:1px solid {_C_BORDER};}}")
+            f"QWidget#roiTopBar{{background:{C_SURFACE};"
+            f"border-bottom:1px solid {C_BORDER};}}")
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
         top_lay.setSpacing(16)
@@ -83,13 +74,13 @@ class ROIPage(QWidget):
         top_lay.addWidget(back)
 
         title = QLabel("Step 2  ·  Region of interest")
-        title.setStyleSheet(f"color:{_C_TEXT}; font-size:13px; font-weight:600;")
+        title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
         top_lay.addWidget(title)
 
         top_lay.addStretch()
 
         start_lbl = QLabel("Strain zero frame")
-        start_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        start_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         start_lbl.setToolTip(
             "Accumulated strain is zero on this frame. It stays on the\n"
             "canvas while you draw the ROI and the origin line that\n"
@@ -107,7 +98,7 @@ class ROIPage(QWidget):
         top_lay.addWidget(self._strain_start_spin)
 
         self._roi_lbl = QLabel("No ROI drawn")
-        self._roi_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._roi_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         top_lay.addWidget(self._roi_lbl)
 
         root.addWidget(top)
@@ -123,8 +114,8 @@ class ROIPage(QWidget):
         toolbar.setObjectName("roiToolbar")
         toolbar.setFixedWidth(64)
         toolbar.setStyleSheet(
-            f"QWidget#roiToolbar{{background:{_C_SURFACE};"
-            f"border-right:1px solid {_C_BORDER};}}")
+            f"QWidget#roiToolbar{{background:{C_SURFACE};"
+            f"border-right:1px solid {C_BORDER};}}")
         tb_lay = QVBoxLayout(toolbar)
         tb_lay.setContentsMargins(10, 16, 10, 16)
         tb_lay.setSpacing(8)
@@ -134,7 +125,7 @@ class ROIPage(QWidget):
         self._tool_group.setExclusive(True)
 
         channel_lbl = QLabel("Edit")
-        channel_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:9px;")
+        channel_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:9px;")
         channel_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb_lay.addWidget(channel_lbl)
 
@@ -179,7 +170,7 @@ class ROIPage(QWidget):
 
         # Seed
         seed_lbl = QLabel("Seed")
-        seed_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:9px; text-align:center;")
+        seed_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:9px; text-align:center;")
         seed_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb_lay.addWidget(seed_lbl)
 
@@ -197,7 +188,7 @@ class ROIPage(QWidget):
         # an undo nobody can find is the same as no undo. Same 44x44 footprint
         # as the tools, and a label, because a bare glyph is not self-evident.
         edit_lbl = QLabel("History")
-        edit_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:9px;")
+        edit_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:9px;")
         edit_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb_lay.addWidget(edit_lbl)
 
@@ -210,11 +201,11 @@ class ROIPage(QWidget):
         # The accent border when there is something to undo is the cue that
         # the action is available at all.
         self._undo_btn.setStyleSheet(
-            f"QPushButton {{ background:{_C_CARD}; color:{_C_TEXT}; "
-            f"border:1px solid {_C_ACCENT}; border-radius:3px; font-size:20px; }} "
-            f"QPushButton:hover {{ background:{_C_ACCENT}; color:#fff; }} "
-            f"QPushButton:disabled {{ background:{_C_CARD}; color:{_C_TEXT3}; "
-            f"border:1px solid {_C_BORDER}; }}"
+            f"QPushButton {{ background:{C_CARD}; color:{C_TEXT}; "
+            f"border:1px solid {C_ACCENT}; border-radius:3px; padding:0; font-size:20px; }} "
+            f"QPushButton:hover {{ background:{C_ACCENT}; color:#fff; }} "
+            f"QPushButton:disabled {{ background:{C_CARD}; color:{C_TEXT3}; "
+            f"border:1px solid {C_BORDER}; }}"
         )
         tb_lay.addWidget(self._undo_btn)
 
@@ -226,9 +217,9 @@ class ROIPage(QWidget):
         clr_btn.setFixedSize(44, 36)
         clr_btn.clicked.connect(self._clear_active_mask)
         clr_btn.setStyleSheet(
-            f"QPushButton {{ background:{_C_CARD}; color:{_C_TEXT2}; "
-            f"border:1px solid {_C_BORDER}; border-radius:3px; font-size:16px; }} "
-            f"QPushButton:hover {{ background:{_C_BORDER}; color:{_C_TEXT}; }}"
+            f"QPushButton {{ background:{C_CARD}; color:{C_TEXT2}; "
+            f"border:1px solid {C_BORDER}; border-radius:3px; padding:0; font-size:16px; }} "
+            f"QPushButton:hover {{ background:{C_BORDER}; color:{C_TEXT}; }}"
         )
         tb_lay.addWidget(clr_btn)
 
@@ -257,8 +248,8 @@ class ROIPage(QWidget):
         footer.setObjectName("roiFooter")
         footer.setFixedHeight(58)
         footer.setStyleSheet(
-            f"QWidget#roiFooter{{background:{_C_SURFACE};"
-            f"border-top:1px solid {_C_BORDER};}}")
+            f"QWidget#roiFooter{{background:{C_SURFACE};"
+            f"border-top:1px solid {C_BORDER};}}")
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(20, 0, 20, 0)
 
@@ -291,24 +282,21 @@ class ROIPage(QWidget):
         # answer is known before we decide whether the tuning step is even
         # needed. "None" skips that step entirely.
         dyn_lbl = QLabel("Dynamic ROI")
-        dyn_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        dyn_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         foot_lay.addWidget(dyn_lbl)
 
         self._cb_dynamic = QComboBox()
-        self._cb_dynamic.addItems(["None", "Contrast", "Edge Detection", "Hybrid"])
+        self._cb_dynamic.addItem("Disabled", "None")
+        self._cb_dynamic.addItem("Enabled", "Layers")
         self._cb_dynamic.setFixedWidth(134)
-        self._cb_dynamic.setToolTip(
-            "Per-frame texture masking, applied inside the ROI you drew.\n"
-            "Useful when material leaves the field, as in cutting tests.\n\n"
-            "Any setting other than None adds a tuning step for the\n"
-            "threshold and for forcing regions in or out by hand.")
-        self._cb_dynamic.currentTextChanged.connect(self._on_dynamic_changed)
+        self._cb_dynamic.setToolTip("Enable Dynamic ROI to draw masks and configure their detectors in Step 3.")
+        self._cb_dynamic.currentIndexChanged.connect(self._on_dynamic_changed)
         foot_lay.addWidget(self._cb_dynamic)
 
         foot_lay.addSpacing(18)
 
         self._seed_status = QLabel("No seed. Defaults to the ROI centroid.")
-        self._seed_status.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+        self._seed_status.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         foot_lay.addWidget(self._seed_status)
 
         foot_lay.addSpacing(24)
@@ -332,16 +320,18 @@ class ROIPage(QWidget):
         self._finish_line_btn.clicked.connect(self._finish_strain_line)
         foot_lay.addWidget(self._finish_line_btn)
         self._canvas.shape_drawing_changed.connect(
-            self._on_shape_drawing_changed)
+            self._sync_strain_drawing_actions)
 
         root.addWidget(footer)
 
     # ------------------------------------------------------------------
-    def _on_dynamic_changed(self, text: str) -> None:
+    def _on_dynamic_changed(self, index: int) -> None:
+        text = self._cb_dynamic.itemData(index)
         analysis = self._wizard.analysis
         old = getattr(analysis.params, "dynamic_roi", "None")
         analysis.params.dynamic_roi = text
         if old != text:
+            analysis.approved_masks = None
             analysis.results.clear()
             # The choice lives on this page, so cache it here rather than
             # relying on a later Parameters/Run action the user may never reach.
@@ -352,7 +342,7 @@ class ROIPage(QWidget):
     def _sync_dynamic_combo(self) -> None:
         cur = getattr(self._wizard.analysis.params, "dynamic_roi", "None") or "None"
         self._cb_dynamic.blockSignals(True)
-        self._cb_dynamic.setCurrentText(cur)
+        self._cb_dynamic.setCurrentIndex(0 if cur == "None" else 1)
         self._cb_dynamic.blockSignals(False)
         self._next_btn.setText("Dynamic ROI  →" if cur not in ("None", "")
                                else "Parameters  →")
@@ -361,6 +351,7 @@ class ROIPage(QWidget):
         analysis = self._wizard.analysis
         frame = min(max(0, int(frame)), len(analysis.def_paths))
         if getattr(analysis, "strain_start_frame", 0) != frame:
+            analysis.approved_masks = None
             analysis.strain_start_frame = frame
             analysis.results.clear()
         image = analysis.frame_image(frame)
@@ -416,9 +407,6 @@ class ROIPage(QWidget):
         self._tool_btns[ROITool.POLYLINE].setChecked(True)
         self._canvas.set_roi_tool(ROITool.POLYLINE)
 
-    def _on_shape_drawing_changed(self, drawing: bool) -> None:
-        self._sync_strain_drawing_actions(bool(drawing))
-
     def _sync_strain_drawing_actions(self, drawing=None) -> None:
         """Swap the navigation button for Done only during an active curve."""
         if drawing is None:
@@ -438,14 +426,14 @@ class ROIPage(QWidget):
         if roi_n and origin_n:
             self._roi_lbl.setText(
                 f"ROI: {roi_n:,} px  ·  strain origin: {origin_n:,} px")
-            self._roi_lbl.setStyleSheet(f"color:{_C_SUCCESS}; font-size:11px;")
+            self._roi_lbl.setStyleSheet(f"color:{C_SUCCESS}; font-size:11px;")
         elif roi_n:
             self._roi_lbl.setText(
                 f"ROI: {roi_n:,} px  ·  draw amber strain-origin line")
             self._roi_lbl.setStyleSheet("color:#c2954f; font-size:11px;")
         else:
             self._roi_lbl.setText("Draw the analysis ROI first")
-            self._roi_lbl.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+            self._roi_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         self._next_btn.setEnabled(roi_n > 0 and origin_n > 0)
 
     def on_enter(self) -> None:
@@ -518,7 +506,7 @@ class ROIPage(QWidget):
             self._wizard.analysis.clear_roi()
             self._wizard.seed_xy = None
             self._seed_status.setText("No seed. Defaults to the ROI centroid.")
-            self._seed_status.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+            self._seed_status.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         self._refresh_mask_status()
 
     def _on_roi_changed(self, mask: np.ndarray) -> None:
@@ -552,7 +540,7 @@ class ROIPage(QWidget):
                 self._wizard.seed_xy = None
                 self._canvas.set_seed_xy(None)
                 self._seed_status.setText("No seed. Defaults to the ROI centroid.")
-                self._seed_status.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+                self._seed_status.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
 
     def _on_seed_placed(self, x: int, y: int) -> None:
         # Negative coordinates mean the seed was removed rather than placed --
@@ -560,11 +548,11 @@ class ROIPage(QWidget):
         if x < 0 or y < 0:
             self._wizard.seed_xy = None
             self._seed_status.setText("No seed. Defaults to the ROI centroid.")
-            self._seed_status.setStyleSheet(f"color:{_C_TEXT2}; font-size:11px;")
+            self._seed_status.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
             return
         self._wizard.seed_xy = (x, y)
         self._seed_status.setText(f"Seed: ({x}, {y})")
-        self._seed_status.setStyleSheet(f"color:{_C_SUCCESS}; font-size:11px;")
+        self._seed_status.setStyleSheet(f"color:{C_SUCCESS}; font-size:11px;")
 
     def _undo(self) -> None:
         """Step back one drawing action on the canvas."""
@@ -580,7 +568,7 @@ class ROIPage(QWidget):
             self._canvas._roi_mask = ana.roi_mask.copy()
             self._canvas.update()
             self._roi_lbl.setText(f"ROI: {int(ana.roi_mask.sum()):,} px (full image)")
-            self._roi_lbl.setStyleSheet(f"color:{_C_SUCCESS}; font-size:11px;")
+            self._roi_lbl.setStyleSheet(f"color:{C_SUCCESS}; font-size:11px;")
             self._refresh_mask_status()
 
     def _load_roi_from_file(self) -> None:
