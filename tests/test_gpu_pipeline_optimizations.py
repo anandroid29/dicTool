@@ -90,3 +90,104 @@ def test_native_solver_recovers_affine_displacement_gradients():
             assert np.median(actual[valid]) == pytest.approx(truth, abs=5e-4)
     finally:
         solver.close()
+
+
+def test_reviewed_cuda_keeps_allocations_and_resets_after_dropout(monkeypatch):
+    from strainx.core.rg_dic import DICParams, ReviewedCudaSequence, run_rg_dic
+    params = DICParams(subset_radius=7, subset_spacing=5, search_radius=4,
+                       hole_recovery="off", mask_subsets_to_roi=False)
+    sequence = ReviewedCudaSequence(params)
+    try:
+        if not sequence.native:
+            pytest.skip("Requires native reviewed masks")
+        solver = sequence.solver
+        starts, allocations = [], []
+        solve, prepare = solver.solve_frame, solver.precompute_reference
+        def record_start(*args, **kwargs):
+            starts.append(kwargs["warm_start"])
+            return solve(*args, **kwargs)
+        def record_setup(*args):
+            allocations.append(1)
+            return prepare(*args)
+        monkeypatch.setattr(solver, "solve_frame", record_start)
+        monkeypatch.setattr(solver, "precompute_reference", record_setup)
+        image = np.random.default_rng(7).random((80, 96))
+        full = np.ones(image.shape, bool)
+        left = np.indices(image.shape)[1] < 48
+        right = ~left
+        empty = np.zeros_like(full)
+        prev = image
+        for src, dst in [(full, full), (left, full), (right, full),
+                         (full, empty), (empty, full), (full, full)]:
+            cur = np.roll(prev, 1, axis=1)
+            r = run_rg_dic(prev, cur, src, params, destination_mask=dst,
+                           use_cuda=True, cuda_sequence=sequence)
+            assert not (r.analyzed & ~src).any()
+            if src.any() and dst.any():
+                assert r.analyzed.any()
+                np.testing.assert_allclose(r.u[r.analyzed], 1., atol=.06)
+            else:
+                assert not r.analyzed.any()
+            prev = cur
+        assert starts == [False, True, False, False]
+        assert allocations == [1]
+    finally:
+        sequence.close()
+
+
+def test_reviewed_cuda_destination_hole_and_strict_support():
+    from strainx.core.rg_dic import DICParams, ReviewedCudaSequence, run_rg_dic
+    params = DICParams(subset_radius=7, subset_spacing=5, search_radius=4)
+    seq = ReviewedCudaSequence(params)
+    try:
+        if not seq.native:
+            pytest.skip("Requires native reviewed masks")
+        image = np.random.default_rng(123).random((80, 96))
+        src = np.ones(image.shape, bool)
+        dst = src.copy()
+        dst[:, 46:] = False
+        for support in (.3, 1.):
+            seq.reset()
+            r = run_rg_dic(image, np.where(dst, np.roll(image, 1, 1), 1.), src,
+                           params, destination_mask=dst, minimum_support=support,
+                           use_cuda=True, cuda_sequence=seq)
+            assert r.analyzed[:, 32].any()
+            assert bool(r.analyzed[:, 42].any()) == (support < 1)
+            assert not r.analyzed[:, 45:].any()
+            np.testing.assert_allclose(r.u[r.analyzed], 1., atol=.06)
+    finally:
+        seq.close()
+
+
+def test_reviewed_cuda_tracks_subpixel_motion_at_moving_boundaries():
+    from scipy.ndimage import binary_erosion, gaussian_filter, shift
+    from strainx.core.rg_dic import ReviewedCudaSequence, run_rg_dic
+
+    params = DICParams(subset_radius=10, subset_spacing=3, search_radius=5)
+    ref = gaussian_filter(np.random.default_rng(123).random((192, 224)), 1)
+    y, x = np.indices(ref.shape)
+
+    def mask(t):
+        d2 = (x - 110 - t * 1.35)**2 + (y - 96 + t * .65)**2
+        return (d2 < 82**2) & (d2 > 20**2)
+
+    seq = ReviewedCudaSequence(params)
+    try:
+        if not seq.native:
+            pytest.skip("Requires native reviewed masks")
+        prev = ref
+        for t in range(3):
+            cur = shift(ref, (-.65 * (t + 1), 1.35 * (t + 1)), order=3)
+            src, dst = mask(t), mask(t + 1)
+            result = run_rg_dic(
+                np.where(src, prev, 0.), np.where(dst, cur, 1.), src, params,
+                destination_mask=dst, minimum_support=.3, use_cuda=True,
+                cuda_sequence=seq)
+            edge = result.analyzed & ~binary_erosion(src, iterations=10)
+            error = np.hypot(result.u - 1.35, result.v + .65)
+            assert edge.sum() > 550
+            assert np.percentile(error[edge], 95) < .06
+            assert np.percentile(error[result.analyzed], 95) < .04
+            prev = cur
+    finally:
+        seq.close()

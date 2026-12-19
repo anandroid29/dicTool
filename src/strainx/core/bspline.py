@@ -66,23 +66,25 @@ class BSplineInterpolator:
 
 def image_gradient(image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     img = image.astype(np.float64, copy=False)
-    coeff = spline_filter(img, order=BSPLINE_ORDER, mode="mirror", output=np.float64)
-    H, W = img.shape
-
-    yr, xr = np.mgrid[0:H, 0:W]
-    yr = yr.ravel().astype(np.float64)
-    xr = xr.ravel().astype(np.float64)
+    # At integer grid coordinates interpolation along the untouched axis is
+    # the identity. Filter only the differentiated axis, using the same
+    # centred finite difference of the quintic spline as eval(x +/- h).
+    from scipy.ndimage import correlate1d, spline_filter1d
     h = 1e-4
+    offsets = np.arange(-3, 4, dtype=float)
+    impulse = np.zeros(15)
+    impulse[7] = 1
+    def weights(shift):
+        return map_coordinates(impulse, [7 - offsets + shift], order=BSPLINE_ORDER,
+                               mode="mirror", prefilter=False)
+    kernel = (weights(h) - weights(-h)) / (2 * h)
+    kernel = (kernel - kernel[::-1]) * .5
 
-    def _mc(dx, dy):
-        return map_coordinates(
-            coeff, [yr + dy, xr + dx],
-            order=BSPLINE_ORDER, mode="mirror", prefilter=False,
-        )
+    def derivative(axis):
+        coeff = spline_filter1d(img, order=BSPLINE_ORDER, axis=axis, mode="mirror")
+        return correlate1d(coeff, kernel, axis=axis, mode="mirror")
 
-    grad_x = ((_mc(h, 0) - _mc(-h, 0)) / (2 * h)).reshape(H, W)
-    grad_y = ((_mc(0, h) - _mc(0, -h)) / (2 * h)).reshape(H, W)
-    return grad_x, grad_y
+    return derivative(1), derivative(0)
 
 
 def circular_subset(radius: int) -> tuple[np.ndarray, np.ndarray]:

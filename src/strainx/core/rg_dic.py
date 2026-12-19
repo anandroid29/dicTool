@@ -76,6 +76,7 @@ class DICParams:
     # just a crop of a larger uniform speckle field, where the surrounding
     # pixels are valid data and masking only throws away support.
     mask_subsets_to_roi: bool = True
+    minimum_support: float = 0.30  # Fraction of the original circular subset.
     # 1 = affine shape function (6 params), 2 = quadratic (12 params).
     # Second order captures curvature inside the subset and reduces systematic
     # error where the strain gradient is high, at the cost of substantially
@@ -124,6 +125,130 @@ class DICResult:
     grid_x: np.ndarray; grid_y: np.ndarray
 
 
+def _cuda_fields(solver, cur, params, gx, gy, seed_xy, guess, warm=False):
+    x, y = seed_xy if seed_xy is not None else (gx.mean(), gy.mean())
+    distances = (solver.gx_flat - x)**2 + (solver.gy_flat - y)**2
+    seed = np.argmin(np.where(solver.valid_mask, distances, np.inf))
+    fields = solver.solve_frame(cur, seed_idx=int(seed), seed_guess=guess, warm_start=warm)
+    recovery = params.hole_recovery
+    if recovery in ("neighbour", "ncc"):
+        accepted = np.isfinite(fields[6][gy, gx]).sum()
+        for _ in range(params.hole_recovery_passes):
+            if accepted == len(gx):
+                break
+            fields = solver.recover_failed(*guess, strategy=recovery)
+            count = np.isfinite(fields[6][gy, gx]).sum()
+            if count <= accepted:
+                break
+            accepted = count
+    return fields
+
+
+class ReviewedCudaSequence:
+    """Keep one native solver and its affine history for adjacent reviewed pairs."""
+
+    def __init__(self, params):
+        from .cuda_native import NativeCudaSolver
+        self.solver = NativeCudaSolver(params)
+        self.native = self.solver.supports_reviewed_masks
+        self.params = params
+        self.reset()
+
+    def reset(self):
+        self.previous_image = self.previous_mask = self.previous_extended = None
+        self.accepted = None
+
+    def close(self):
+        self.reset()
+        self.solver.close()
+
+    def solve(self, ref, cur, source, destination, support, gx, gy, seed, guess, progress):
+        solver = self.solver
+        adjacent = self.previous_image is ref
+        reuse = adjacent and np.array_equal(source, self.previous_mask)
+        if not solver._initialized:
+            solver.precompute_reference(_extend_material(ref, source), source)
+        else:
+            # The next source can be smaller than the previous destination
+            # after clipping to the static ROI. Never promote an incompatible spline.
+            solver.update_reference_image(self.previous_extended if reuse else
+                                          _extend_material(ref, source))
+        solver.set_masks(source, destination, support)
+        warm = adjacent and self.accepted is not None and (self.accepted & source).any()
+        mode = "affine warm start" if warm else "NCC seed search"
+        _report(progress, 0., f"CUDA {mode} and masked IC-GN…")
+        extended = _extend_material(cur, destination)
+        fields = _cuda_fields(solver, extended, self.params, gx, gy, seed, guess, warm)
+        valid = np.isfinite(fields[6]) & np.isfinite(fields[0]) & np.isfinite(fields[1])
+        self.previous_image, self.previous_mask = cur, destination
+        self.previous_extended, self.accepted = extended, valid
+        _report(progress, 1., f"CUDA masked IC-GN accepted {valid.sum():,} of {len(gx):,} centres.")
+        return DICResult(*fields, valid, gx, gy)
+
+
+def _extend_material(image, mask):
+    """Keep excluded intensities out of spline coefficients and gradients."""
+    if mask.all():
+        return image
+    from scipy.ndimage import distance_transform_edt
+    nearest = distance_transform_edt(~mask, return_distances=False, return_indices=True)
+    return image[tuple(nearest)]
+
+
+def _cuda_interior(ref, cur, source, destination, params, gx, gy, seed_xy, guess, progress_cb):
+    """Accept native affine fits only when both complete disks are supported.
+
+    Images have already been extended from permitted pixels. All boundary
+    cases go to the masked CPU solver. Interior retries follow hole recovery.
+    """
+    from .cuda_native import NativeCudaSolver
+    solver = NativeCudaSolver(params)
+    try:
+        solver.precompute_reference(ref, source)
+        recovery = params.hole_recovery
+        fields = _cuda_fields(solver, cur, params, gx, gy, seed_xy, guess)
+    finally:
+        solver.close()
+
+    # Axis-aligned bounds of the warped disk contain every rounded sample.
+    # A summed-area table makes this check independent of subset size.
+    import cv2
+    def inside(mask, x, y, rx, ry):
+        h, w = mask.shape
+        x0, x1 = np.rint(x - rx), np.rint(x + rx)
+        y0, y1 = np.rint(y - ry), np.rint(y + ry)
+        ok = (x0 >= 0) & (x1 < w) & (y0 >= 0) & (y1 < h)
+        if mask.all():
+            return ok
+        table = cv2.integral(np.uint8(~mask))
+        left, right = x0[ok].astype(int), x1[ok].astype(int) + 1
+        top, bottom = y0[ok].astype(int), y1[ok].astype(int) + 1
+        ok[ok] = (table[bottom, right] - table[top, right]
+                  - table[bottom, left] + table[top, left]) == 0
+        return ok
+
+    u, v, ux, uy, vx, vy, score = (field[gy, gx] for field in fields)
+    radius = params.subset_radius
+    fitted = np.isfinite(score) & (score < params.corr_cutoff)
+    # A failed native fit has no warp. Use the pair's initial translation
+    # only to identify possible boundary work, never as a displacement result.
+    full = inside(source, gx, gy, radius, radius)
+    full &= inside(destination, gx + np.where(fitted, u, guess[0]),
+                   gy + np.where(fitted, v, guess[1]),
+                   radius * np.where(fitted, np.hypot(1 + ux, uy), 1.0),
+                   radius * np.where(fitted, np.hypot(vx, 1 + vy), 1.0))
+    good = fitted & full
+    pending = ~full if recovery == "off" else ~good
+    _report(progress_cb, 0.0, f"CUDA NCC + IC-GN complete. {good.sum():,} accepted from CUDA. "
+            f"CPU queue: {(~full).sum():,} possible boundary subsets, "
+            f"{(pending & full).sum():,} interior retries.")
+    valid = np.zeros(source.shape, bool)
+    valid[gy[good], gx[good]] = True
+    for field in fields:
+        field[~valid] = np.nan
+    return DICResult(*fields, valid, gx, gy), pending
+
+
 def run_rg_dic(
     ref_image: np.ndarray,
     cur_image: np.ndarray,
@@ -134,39 +259,57 @@ def run_rg_dic(
     cancel_flag: Optional[list] = None,
     guess_u: float = 0.0,
     guess_v: float = 0.0,
-    destination_mask=None, minimum_support=0.30,
+    destination_mask=None, minimum_support=None, use_cuda=False, cuda_sequence=None,
 ) -> DICResult:
     (BSplineInterpolator, circular_subset, image_gradient, _, _, _,
      infer_intensity_scale) = _solver_components()
     if cancel_flag is None:
         cancel_flag = [False]
 
+    if minimum_support is None:
+        minimum_support = params.minimum_support
+    if not 0.2 <= minimum_support <= 1.0:
+        raise ValueError("Subset support must be between 20% and 100%.")
+    if destination_mask is None and params.mask_subsets_to_roi:
+        destination_mask = roi_mask
     H, W = ref_image.shape
     grid_x, grid_y = _build_grid(roi_mask, params.subset_radius, params.subset_spacing)
     n_total = len(grid_x)
     if destination_mask is not None:
-        from scipy.ndimage import distance_transform_edt
-
         if not n_total or not destination_mask.any():
+            if cuda_sequence is not None:
+                cuda_sequence.reset()
             # An empty frame is a dropout, not a reason to abort the sequence.
             return DICResult(*(np.full((H, W), np.nan) for _ in range(7)),
                              np.zeros((H, W), bool), grid_x, grid_y)
 
-        def extend(image, mask):
-            # Gradients, spline coefficients and NCC initialization must not
-            # depend on the intensities of the tool or background.
-            if mask.all():
-                return image
-            nearest = distance_transform_edt(~mask, return_distances=False,
-                                             return_indices=True)
-            return image[tuple(nearest)]
-
-        ref_image = extend(ref_image, roi_mask)
-        cur_image = extend(cur_image, destination_mask)
+        if use_cuda:
+            sequence = cuda_sequence or ReviewedCudaSequence(params)
+            try:
+                if sequence.native:
+                    return sequence.solve(ref_image, cur_image, roi_mask, destination_mask,
+                                          minimum_support, grid_x, grid_y, seed_xy,
+                                          (guess_u, guess_v), progress_cb)
+            finally:
+                if cuda_sequence is None:
+                    sequence.close()
+        ref_image = _extend_material(ref_image, roi_mask)
+        cur_image = _extend_material(cur_image, destination_mask)
     if n_total == 0:
         raise ValueError("No valid subset centres. Reduce subset_radius or subset_spacing.")
 
-    _report(progress_cb, 0.0, "Precomputing B-spline coefficients…")
+    result = None
+    if use_cuda and destination_mask is not None:
+        _report(progress_cb, 0.0, "CUDA NCC seed search and affine IC-GN…")
+        result, pending = _cuda_interior(ref_image, cur_image, roi_mask, destination_mask,
+                                params, grid_x, grid_y, seed_xy, (guess_u, guess_v), progress_cb)
+        grid_x, grid_y = grid_x[pending], grid_y[pending]
+        n_total = len(grid_x)
+        if not n_total or cancel_flag[0]:
+            _report(progress_cb, 1.0, "Done.")
+            return result
+    else:
+        _report(progress_cb, 0.0, "Precomputing B-spline coefficients…")
     ref_f64       = ref_image.astype(np.float64)
     cur_image_raw = cur_image.astype(np.float64)
     # Occlusion cutoffs in icgn.py are fractions of the intensity range, so the
@@ -179,13 +322,14 @@ def run_rg_dic(
         ys_roi, xs_roi = np.where(roi_mask)
         seed_xy = (int(xs_roi.mean()), int(ys_roi.mean()))
 
-    n_workers = os.cpu_count() or 4
-    if n_total < 200 or n_workers < 2:
-        n_workers = 1
+    # Keep the seed domains stable even when limiting concurrent workers.
+    # Changing the partition changes which seed points can initiate growth.
+    partitions = (os.cpu_count() or 4) if n_total >= 200 else 1
+    n_workers = max(1, min(partitions, n_total // 512))
 
     order  = np.lexsort((grid_x, grid_y))
     gx_s, gy_s = grid_x[order], grid_y[order]
-    splits = np.array_split(np.arange(n_total), n_workers)
+    splits = np.array_split(np.arange(n_total), partitions)
     # Propagation uses four neighbours. Seed every connected piece of each
     # worker's grid, including pieces separated by the worker partition.
     from scipy.ndimage import label
@@ -221,7 +365,7 @@ def run_rg_dic(
     shape = (H, W)
     # Each domain owns distinct grid points. Workers write directly to their
     # own pixels in the final result, including during neighbour recovery.
-    result = DICResult(
+    result = result or DICResult(
         u=np.full(shape, np.nan), v=np.full(shape, np.nan),
         du_dx=np.full(shape, np.nan), du_dy=np.full(shape, np.nan),
         dv_dx=np.full(shape, np.nan), dv_dy=np.full(shape, np.nan),
@@ -231,6 +375,8 @@ def run_rg_dic(
 
     import threading
     shared_state = {"done": 0, "total": n_total}
+    if use_cuda and destination_mask is not None:
+        shared_state["cpu_centres"] = np.zeros(shape, bool)
     progress_lock = threading.Lock()
 
     args_list = [
@@ -250,6 +396,11 @@ def run_rg_dic(
             for future in as_completed(futures):
                 future.result()
 
+    if "cpu_centres" in shared_state:
+        attempted = np.count_nonzero(shared_state["cpu_centres"])
+        accepted = np.count_nonzero(result.analyzed[grid_y, grid_x])
+        _report(progress_cb, 1.0, f"After CUDA, CPU IC-GN ran at {attempted:,} centres "
+                f"and accepted {accepted:,} before destination-centre filtering.")
     _report(progress_cb, 1.0, "Done.")
     return result
 
@@ -322,6 +473,8 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
                     break
             if not np.isfinite(subset.cond) or subset.cond > 1e12:
                 break
+            if "cpu_centres" in shared_state:
+                shared_state["cpu_centres"][y, x] = True
             guess, score, converged = run_icgn(interp, subset, guess, *args, **kwargs)
             if not np.isfinite(score):
                 break

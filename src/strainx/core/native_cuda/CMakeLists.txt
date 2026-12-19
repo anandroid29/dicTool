@@ -20,6 +20,12 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 target_compile_definitions(strainx_cuda PRIVATE STRAINX_CUDA_EXPORTS=1)
+if(WIN32)
+    # A running Windows app locks its loaded DLL. Keep the previous runtime
+    # available for older versions of strainX.
+    set_target_properties(strainx_cuda PROPERTIES OUTPUT_NAME "strainx_cuda_23")
+endif()
+
 if(MSVC)
     target_compile_options(strainx_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;-diag-suppress=177;-Xcompiler=/O2>)

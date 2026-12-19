@@ -94,6 +94,8 @@ class LayerEngine:
         self.history = {}
         self.decisions = {}
         self.flow = None
+        self.painters = {}
+        self.prepared = {}
 
     def compose(self, layers, image, index, analysis, selected=None, sequential=True):
         # Layer operations mutate their accumulator, never the Step 2 ROI.
@@ -121,7 +123,11 @@ class LayerEngine:
                 output[inc] = True
                 labels[inc] = 2
                 continue
-            region = geometry(layer, index)
+            if cfg["method"] == "Paint":
+                # Strokes describe the whole picture, so no search area applies.
+                region = np.ones(image.shape, bool)
+            else:
+                region = geometry(layer, index)
             uid = cfg["id"]
             old = self.history.get(uid)
             if (sequential and cfg.get("track") and old is not None and old[0] == index-1
@@ -143,7 +149,14 @@ class LayerEngine:
                 if selected is not None:
                     return region, region, region
                 continue
-            detected = self.detect(cfg, region, image, index, analysis, sequential)
+            if cfg["method"] == "Paint":
+                detected = self.painted(cfg, image, index, analysis)
+                if detected is None:
+                    if selected is not None:
+                        return ~region, None, None
+                    continue
+            else:
+                detected = self.detect(cfg, region, image, index, analysis, sequential)
             if selected is not None:
                 if cfg["operation"] == "Exclude":
                     return detected, None, detected
@@ -162,6 +175,39 @@ class LayerEngine:
                 output |= detected
                 labels[detected] = 2
         return output, labels == 2, labels == 1
+
+    def painted(self, cfg, image, index, analysis):
+        """Apply the painted classes, or return None until there are enough strokes."""
+        from .analysis import _load_image
+        from .roi_paint import PaintModel, prepare, ready
+        strokes = cfg.get("strokes", {})
+        settings = json.dumps(strokes, sort_keys=True)
+        key = cfg["id"], "Paint"
+        cached = self.cache.get(key)
+        if cached and cached[0] == settings:
+            return cached[1]
+        known = self.painters.get(cfg["id"])
+        if known is None or known[0] != settings:
+            if not ready(strokes, image.shape):
+                return None
+
+            def load(i):
+                if i not in self.prepared:
+                    if i > len(analysis.def_paths):
+                        raise ValueError(f"Frame {i} has painted strokes but is not loaded. "
+                                         "Import the full image sequence to use this mask.")
+                    # Read the file directly: the analysis keeps a one-frame cache
+                    # that belongs to the interface thread.
+                    frame = analysis.reference_image if i == 0 else _load_image(analysis.def_paths[i-1])
+                    if len(self.prepared) >= 6:
+                        self.prepared.pop(next(iter(self.prepared)))
+                    self.prepared[i] = prepare(frame)
+                return self.prepared[i]
+            known = settings, PaintModel(strokes, image.shape, load)
+            self.painters[cfg["id"]] = known
+        result = known[1].mask(self.prepared.get(index) or prepare(image), image.shape)
+        self.cache[key] = settings, result, None
+        return result
 
     def detect(self, cfg, region, image, index, analysis, sequential):
         from .analysis import _load_image

@@ -359,6 +359,10 @@ class AnalysisPage(QWidget):
         while True:
             try:
                 latest = self._progress_queue.get_nowait()
+                # Fast CUDA stages can finish between GUI polls. Keep their
+                # diagnostics even when only the latest frame is repainted.
+                if "CUDA" in latest[2]:
+                    self._append_log(latest[2])
             except queue.Empty:
                 break
         if latest is not None:
@@ -498,40 +502,10 @@ class AnalysisPage(QWidget):
 
             # --- Draw live ROI overlay ---
             try:
-                dense_mask = None
-                source_mask = self._thumbnail_source_mask(idx)
-                if idx == 0:
-                    # Keep frame 1 identical to the mask approved on the
-                    # Dynamic ROI page. Later thumbnails continue to show the
-                    # measured per-frame validity as before.
-                    if source_mask is not None:
-                        dense_mask = source_mask.astype(np.uint8) * 255
-                elif source_mask is not None:
-                    valid_mask = source_mask
-                    if valid_mask.any():
-                        s = max(1, analysis.params.subset_spacing)
-
-                        # Dilate the sparse subset grid into a solid mask
-                        kernel = np.ones((s + 1, s + 1), np.uint8)
-                        dense_mask = cv2.dilate(
-                            valid_mask.astype(np.uint8), kernel
-                        )
-
-                        # Fill enclosed holes using flood-fill from borders.
-                        padded = np.zeros(
-                            (dense_mask.shape[0] + 2, dense_mask.shape[1] + 2),
-                            dtype=np.uint8,
-                        )
-                        padded[1:-1, 1:-1] = dense_mask
-                        flood = padded.copy()
-                        cv2.floodFill(flood, None, (0, 0), 255)
-                        interior_holes = 255 - flood[1:-1, 1:-1]
-                        dense_mask = np.maximum(
-                            dense_mask * 255, interior_holes)
-
+                dense_mask = self._thumbnail_source_mask(idx)
                 if dense_mask is not None and dense_mask.any():
                     thumb_mask = cv2.resize(
-                        dense_mask, (thumb_w, thumb_h),
+                        dense_mask.astype(np.uint8, copy=False), (thumb_w, thumb_h),
                         interpolation=cv2.INTER_NEAREST,
                     )
                     roi_pixels = thumb_mask > 0
@@ -558,19 +532,19 @@ class AnalysisPage(QWidget):
             traceback.print_exc()
 
     def _thumbnail_source_mask(self, idx: int) -> Optional[np.ndarray]:
-        """Authoritative mask before thumbnail-only densification."""
+        """Show material on the displayed deformed image, independent of fit success."""
         analysis = self._wizard.analysis
-        if idx == 0:
-            return analysis.reference_analysis_mask()
-        if idx < 0 or idx >= len(analysis.results):
-            return None
-        result = analysis.results[idx]
-        if result is None or not hasattr(result, "u"):
-            return None
-        valid = np.isfinite(result.u) & np.isfinite(result.v)
-        if result.valid is not None:
-            valid &= result.valid
-        return valid
+        frame = idx + 1  # def_paths excludes the reference
+        static = analysis.roi_mask
+        if analysis.approved_masks is not None:
+            return static & analysis.approved_masks.mask(frame)
+        if analysis.params.dynamic_roi in ("None", None):
+            return static
+        for index, material in getattr(analysis, "_live_preview_masks", ()):
+            if index == frame:
+                return static & material
+        # A live frame has no known material mask until its detector runs.
+        return None
 
     @pyqtSlot()
     def _on_finished(self) -> None:

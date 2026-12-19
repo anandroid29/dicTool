@@ -57,7 +57,7 @@ def main() -> int:
     run(configure)
     run(["cmake", "--build", str(BUILD), "--config", args.config, "--parallel"])
 
-    names = ("strainx_cuda.dll", "libstrainx_cuda.so", "libstrainx_cuda.dylib")
+    names = ("strainx_cuda_23.dll", "libstrainx_cuda.so", "libstrainx_cuda.dylib")
     products = [path for name in names for path in (BUILD / "bin").glob(f"**/{name}")]
     if not products:
         raise SystemExit(

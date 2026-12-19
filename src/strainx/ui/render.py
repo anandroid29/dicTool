@@ -181,26 +181,53 @@ def sample_colorbar(value: float, vmin: float, vmax: float,
                  for a, b in zip(colors[lower], colors[upper]))
 
 
-def _resize_field_colors(small, valid, vmin, vmax, cmap_name, size,
-                          mark_out_of_range):
-    """Resize premultiplied colour and coverage without bleeding invalid pixels."""
-    import matplotlib.colors as mc
+def _expand_grid(grid, spacing):
+    """Bilinear interpolation with samples exactly at (row*s, col*s)."""
+    if spacing == 1:
+        return grid
+    # Image resizing assumes cell midpoints. Here the first and last centres
+    # are the endpoints and each pair spans exactly s pixels.
+    for axis in (1, 0):
+        n = grid.shape[axis]
+        if n == 1:
+            continue
+        left, remainder = np.divmod(np.arange((n - 1) * spacing + 1), spacing)
+        weight = remainder.astype(np.float32) / spacing
+        if axis == 0:
+            weight = weight[:, None]
+        grid = (np.take(grid, left, axis=axis) * (1 - weight) +
+                np.take(grid, np.minimum(left + 1, n - 1), axis=axis) * weight)
+    return grid
 
-    norm = mc.Normalize(vmin=vmin, vmax=vmax, clip=True)
+
+def _grid_overlay(small, valid, spacing, shape, ymin, xmin, roi_mask,
+                  vmin, vmax, cmap_name, alpha, mark_out_of_range):
+    """Interpolate measurements before clipping and looking up their colours."""
+    values = _expand_grid(np.where(valid, small, 0), spacing)
+    coverage = None
+    if not valid.all():
+        # Failed centres contribute no value and stay transparent.
+        coverage = _expand_grid(valid.astype(np.float32), spacing)
+        np.divide(values, coverage, out=values, where=coverage > 0)
+
+    out = np.zeros((*shape, 4), dtype=np.uint8)
+    h, w = values.shape
+    window = out[ymin:ymin + h, xmin:xmin + w]
     cmap = get_cmap(cmap_name, 256)
-    rgba = cmap(norm(np.where(valid, small, vmin)), bytes=True).astype(np.float32)
-    if mark_out_of_range:
-        # Compare the original values before normalisation clips them.
-        rgba[valid & (small > vmax), :3] = OVER_RANGE_RGB
-        rgba[valid & (small < vmin), :3] = UNDER_RANGE_RGB
-
-    coverage = valid.astype(np.float32)
-    premult = cv2.resize(
-        rgba[..., :3] * coverage[..., None], size, interpolation=cv2.INTER_LINEAR)
-    coverage = cv2.resize(coverage, size, interpolation=cv2.INTER_LINEAR)
-    if premult.ndim == 2:
-        premult = premult[..., None]
-    return coverage, premult
+    # Bound temporary colour lookup buffers on large frames.
+    for start in range(0, h, 256):
+        data = values[start:start + 256]
+        block = window[start:start + 256]
+        scaled = ((data - vmin) / (vmax - vmin) if vmax > vmin
+                  else np.zeros_like(data, dtype=float))
+        block[:] = cmap(np.clip(scaled, 0., 1.), bytes=True)
+        if mark_out_of_range:
+            block[data > vmax, :3] = OVER_RANGE_RGB
+            block[data < vmin, :3] = UNDER_RANGE_RGB
+        block[..., 3] = alpha if coverage is None else coverage[start:start + 256] * alpha
+    if roi_mask is not None:
+        window[~np.asarray(roi_mask, dtype=bool)[ymin:ymin + h, xmin:xmin + w], 3] = 0
+    return out
 
 
 def field_to_rgba(arr: np.ndarray, vmin: float, vmax: float, cmap_name: str,
@@ -209,16 +236,9 @@ def field_to_rgba(arr: np.ndarray, vmin: float, vmax: float, cmap_name: str,
                   mark_out_of_range: bool = False) -> Optional[np.ndarray]:
     """Colour-mapped RGBA overlay for a sparse field, as uint8 (H, W, 4).
 
-    The field is only populated on the correlation grid, so it is decimated to
-    that grid, hole-filled by nearest neighbour, colour-mapped, and then resized
-    back up. Doing it in that order is what avoids the blocky look: the
-    interpolation happens on colours at grid resolution rather than on a
-    mostly-NaN full-resolution array.
-
-    The colormap is applied exactly as defined. Nothing is done to the colours
-    afterwards, because the colourbar is drawn from the same colormap and any
-    post-hoc adjustment here would break the correspondence between a colour on
-    screen and the value the bar says it means.
+    Interpolate the scalar field on its actual subset grid, then apply the
+    display limits and colormap. Measured centres retain their original values
+    and missing centres remain transparent.
 
     With `mark_out_of_range`, values beyond the limits are flagged in colours no
     colormap contains, so a scale that is hiding data says so.
@@ -258,36 +278,15 @@ def field_to_rgba(arr: np.ndarray, vmin: float, vmax: float, cmap_name: str,
     if not small_mask.any():
         return None
 
-    th, tw = ymax - ymin + 1, xmax - xmin + 1
-    coverage, premult = _resize_field_colors(
-        small, small_mask, vmin, vmax, cmap_name, (tw, th), mark_out_of_range)
-
-    # Un-premultiply by multiplying with a reciprocal computed once in 2-D,
-    # rather than dividing in 3-D under a `where=` mask. A masked ufunc runs a
-    # slow path over every element of the full-size array; the reciprocal is a
-    # third of the work and the multiply is a plain vectorised one. Coverage at
-    # or below the floor yields a reciprocal of exactly zero, so those pixels
-    # come out black-and-transparent exactly as before.
-    inv_coverage = np.where(coverage > 1e-6, 1.0 / np.maximum(coverage, 1e-12), 0.0)
-
-    # Compose straight into the output. The previous version built a full
-    # bounding-box RGBA block and then copied it in, which allocated and copied
-    # the image twice over on every frame.
-    out = np.zeros((arr.shape[0], arr.shape[1], 4), np.float32)
-    window = out[ymin:ymax + 1, xmin:xmax + 1]
-    np.multiply(premult, inv_coverage[..., None], out=window[..., :3])
-    np.multiply(coverage, float(alpha), out=window[..., 3])
-    if roi_mask is not None:
-        out[~roi_mask, 3] = 0.0
-    out[~np.isfinite(out)] = 0.0
-    return np.ascontiguousarray(out.astype(np.uint8))
+    return _grid_overlay(small, small_mask, s, arr.shape, ymin, xmin, roi_mask,
+                         vmin, vmax, cmap_name, alpha, mark_out_of_range)
 
 
 def _compact_field_to_rgba(
         arr: CompactField, vmin: float, vmax: float, cmap_name: str,
         roi_mask: Optional[np.ndarray] = None, spacing: int = 3,
         alpha: int = 195, mark_out_of_range: bool = False):
-    """Colour a packed subset field without constructing a dense float image."""
+    """Reconstruct the occupied subset grid from a packed field."""
     if not arr.indices.size:
         return None
 
@@ -313,22 +312,8 @@ def _compact_field_to_rgba(
     small[gy, gx] = values
     small_mask[gy, gx] = True
 
-    th, tw = ymax - ymin + 1, xmax - xmin + 1
-    coverage, premult = _resize_field_colors(
-        small, small_mask, vmin, vmax, cmap_name, (tw, th), mark_out_of_range)
-    rgb = np.zeros_like(premult, dtype=np.float32)
-    np.divide(premult, coverage[..., None], out=rgb,
-              where=coverage[..., None] > 1e-6)
-    big = np.zeros((th, tw, 4), dtype=np.float32)
-    big[..., :3] = rgb
-    big[..., 3] = coverage * float(alpha)
-    if roi_mask is not None:
-        big[~np.asarray(roi_mask, dtype=bool)[ymin:ymax + 1,
-                                             xmin:xmax + 1], 3] = 0.0
-    big[~np.isfinite(big)] = 0.0
-    out = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)
-    out[ymin:ymax + 1, xmin:xmax + 1] = big.astype(np.uint8)
-    return np.ascontiguousarray(out)
+    return _grid_overlay(small, small_mask, s, arr.shape, ymin, xmin, roi_mask,
+                         vmin, vmax, cmap_name, alpha, mark_out_of_range)
 
 
 # ---------------------------------------------------------------------------

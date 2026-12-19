@@ -11,7 +11,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QTimer, QSize
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QListWidget, QListWidgetItem, QInputDialog, QWidget, QVBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
+    QListWidget, QListWidgetItem, QInputDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
     QScrollArea, QSlider, QCheckBox, QFrame, QSizePolicy, QButtonGroup, QSpinBox, QToolButton, QStyle,
 )
 
@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 
 _C_INCLUDE = (16, 185, 129)    # green
 _C_EXCLUDE = (239, 68, 68)     # red
+
+# Painted classes, keyed by the label stored in the strokes.
+_PAINT = {1: ("Material", (34, 197, 94)), 2: ("Air", (56, 189, 248)), 3: ("Tool", (251, 146, 60))}
+_PAINT_BRUSH = 6
 
 _PANEL_W = 400
 
@@ -62,6 +66,10 @@ class DynamicROIPage(QWidget):
         self._future_overrides: dict[int, dict[str, object]] = {}
         self._layers = []
         self._active_layer = 0
+        self._editing_boundaries = set()
+        self._paint_class = 1
+        self._paint_brush = _PAINT_BRUSH
+        self._shape_brush = None           # brush size to restore after painting
         self._edit_scope = "global"
         # Global and exact-frame editing are independent workspaces.  Keeping
         # their selections separately prevents (for example) choosing Circle
@@ -113,10 +121,12 @@ class DynamicROIPage(QWidget):
         back.setFixedWidth(90)
         back.clicked.connect(self._wizard.go_roi)
         top_lay.addWidget(back)
-        title = QLabel("Step 3  ·  Dynamic ROI")
-        title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
-        top_lay.addWidget(title)
-        top_lay.addStretch()
+        self._boundary_bar = QWidget()
+        header = QHBoxLayout(self._boundary_bar)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+        top_lay.addWidget(self._boundary_bar, 3)
+        top_lay.addStretch(1)
         self._reset_view_btn = QPushButton("Reset zoom")
         self._reset_view_btn.setFixedHeight(30)
         self._reset_view_btn.setToolTip("Fit the reference image back into the viewport.")
@@ -139,7 +149,7 @@ class DynamicROIPage(QWidget):
         fbar.setSpacing(7)
         frame_rows.addWidget(_section("EDIT THIS FRAME"))
         frame_rows.addLayout(fbar)
-        frame_tools = QGridLayout()
+        frame_tools = QHBoxLayout()
         frame_rows.addLayout(frame_tools)
         details = QPushButton("More frame options")
         details.setCheckable(True)
@@ -148,7 +158,7 @@ class DynamicROIPage(QWidget):
         advanced_frame.hide()
         advanced_layout = QVBoxLayout(advanced_frame)
         advanced_layout.setContentsMargins(0,0,0,0)
-        defaults = QVBoxLayout()
+        defaults = QHBoxLayout()
         advanced_layout.addLayout(defaults)
         self._frame_override_lbl = QPushButton("Edit frame", self)
         self._frame_override_lbl.setCheckable(True)
@@ -170,7 +180,7 @@ class DynamicROIPage(QWidget):
             frame_tools, tools, lambda tool: self._set_tool(tool, "frame"))
         self._frame_tool_buttons[ROITool.RECTANGLE].setChecked(True)
 
-        frame_rows.addWidget(details)
+        fbar.addWidget(details)
         frame_rows.addWidget(advanced_frame)
         self._copy_prev_btn = QPushButton("Copy prev")
         self._copy_prev_btn.setFixedHeight(30)
@@ -193,7 +203,7 @@ class DynamicROIPage(QWidget):
         self._clear_frame_btn = QPushButton("Clear frame")
         self._clear_frame_btn.setFixedHeight(30)
         self._clear_frame_btn.clicked.connect(self._clear_frame_override)
-        frame_rows.insertWidget(3, self._clear_frame_btn)
+        fbar.addWidget(self._clear_frame_btn)
 
         # Include/exclude overrides are drawn the same way the ROI is, so an
         # accidental region needs the same way back.
@@ -227,15 +237,26 @@ class DynamicROIPage(QWidget):
 
         right = QWidget()
         right.setObjectName("dynamicRoiSidePanel")
-        right.setMinimumWidth(_PANEL_W - 24)
+        right.setFixedWidth(_PANEL_W)
         right.setStyleSheet(
             f"QWidget#dynamicRoiSidePanel{{background:{C_SURFACE};"
             f"border-left:1px solid {C_BORDER};}}")
-        lay = QVBoxLayout(right)
-        lay.setContentsMargins(22, 24, 22, 24)
+        side = QVBoxLayout(right)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        editor = QWidget()
+        editor.setObjectName("dynamicRoiEditor")
+        editor.setStyleSheet(f"QWidget#dynamicRoiEditor {{background:{C_SURFACE};}}")
+        scroll.setWidget(editor)
+        side.addWidget(scroll, 1)
+        lay = QVBoxLayout(editor)
+        lay.setContentsMargins(22, 24, 22, 12)
         lay.setSpacing(10)
         self._view = QComboBox()
-        self._view.addItems(["Combined", "Selected mask"])
+        self._view.addItems(["Combined", "This mask"])
         self._view.currentIndexChanged.connect(lambda: self._render_preview() if self._layers else None)
         view_row = QHBoxLayout()
         view_row.addWidget(self._view, 1)
@@ -243,6 +264,12 @@ class DynamicROIPage(QWidget):
         self._remove_area.setToolTip("Paint or draw exclusions on all frames. Select the frame row for a single-frame cut.")
         self._remove_area.clicked.connect(self._start_cut)
         view_row.addWidget(self._remove_area)
+        self._paint_btn = QPushButton("Paint material")
+        self._paint_btn.setToolTip(
+            "Brush a few strokes over material, air and tool on one frame.\n"
+            "The mask is learned from them and applied to every frame.")
+        self._paint_btn.clicked.connect(self._start_paint)
+        view_row.addWidget(self._paint_btn)
         lay.addLayout(view_row)
         lay.addWidget(_section("LAYERS   ·   APPLIED BOTTOM TO TOP"))
         self._stack = QListWidget()
@@ -278,7 +305,17 @@ class DynamicROIPage(QWidget):
             btn.clicked.connect(action)
             buttons.addWidget(btn)
         self._layer_buttons = buttons
-        lay.addWidget(frame_bar)
+        root.addWidget(frame_bar)
+        self._edit_boundary_btn = QPushButton("Edit boundary")
+        self._edit_boundary_btn.clicked.connect(self._edit_boundary)
+        header.addWidget(self._edit_boundary_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self._full_roi_btn = QPushButton("Full ROI")
+        self._full_roi_btn.clicked.connect(self._whole)
+        self._done_btn = QPushButton("Done")
+        self._done_btn.setStyleSheet(f"background:{C_ACCENT}; color:white; padding:0 18px;")
+        self._done_btn.clicked.connect(self._finish_boundary)
+        for button in (self._edit_boundary_btn, self._full_roi_btn, self._done_btn):
+            button.setFixedHeight(30)
         self._canvas.pixel_picked.connect(self._pick_pixel)
         self._global_title = _section("MASK PROPERTIES")
         lay.addWidget(self._global_title)
@@ -286,9 +323,12 @@ class DynamicROIPage(QWidget):
         form = QVBoxLayout(self._properties)
         form.setContentsMargins(0,0,0,0)
         self._method = QComboBox()
-        self._method.addItems(["Manual", "Contrast", "Hybrid", "Edge Detection", "Intensity", "Colour", "Motion", "GrabCut"])
+        self._method.addItems(["Manual", "Contrast", "Hybrid", "Edge Detection", "Intensity", "Colour", "Motion", "GrabCut", "Paint"])
         self._operation = QComboBox()
         self._operation.addItems(["Include", "Exclude", "Intersect"])
+        self._operation.setAccessibleName("Mask operation")
+        self._operation.setToolTip("Include adds this mask, Exclude removes it, "
+                                   "and Intersect keeps only the overlap.")
         row = QHBoxLayout()
         row.addWidget(self._method)
         row.addWidget(self._operation)
@@ -309,11 +349,11 @@ class DynamicROIPage(QWidget):
         form.addLayout(row)
         form.addWidget(self._upper)
         form.addWidget(self._pick_layer)
+        form.addWidget(self._build_paint_panel())
         row = QHBoxLayout()
-        for text, action in [("Full ROI", self._whole), ("Duplicate", self._duplicate)]:
-            button = QPushButton(text)
-            button.clicked.connect(action)
-            row.addWidget(button)
+        duplicate = QPushButton("Duplicate mask")
+        duplicate.clicked.connect(self._duplicate)
+        row.addWidget(duplicate)
         form.addLayout(row)
         self._mask_options = details = QPushButton("Mask options")
         details.setCheckable(True)
@@ -345,6 +385,9 @@ class DynamicROIPage(QWidget):
         self._use_keys.setToolTip("Interpolate drawings between saved frames. Works with or without motion tracking.")
         self._use_keys.toggled.connect(self._save_controls)
         opts.addWidget(self._use_keys)
+        # Keep saved settings round-trippable while the controls are hidden.
+        self._use_keys.hide()
+        self._options["track"].hide()
         self._key_btn = QPushButton("Save shape at this frame")
         self._key_btn.setToolTip("Save the drawing at this frame. Intermediate frames blend the shapes between saved frames.")
         self._key_btn.clicked.connect(self._key_shape)
@@ -353,6 +396,8 @@ class DynamicROIPage(QWidget):
         clear_keys.clicked.connect(self._clear_keys)
         opts.addWidget(clear_keys)
         opts.addWidget(self._key_btn)
+        self._key_btn.hide()
+        self._clear_key_btn.hide()
         form.addWidget(extra)
         lay.addWidget(self._properties)
         self._loading = False
@@ -370,36 +415,23 @@ class DynamicROIPage(QWidget):
         self._global_mode_btn.clicked.connect(
             lambda: self._activate_scope("global"))
         self._global_mode_btn.hide()
-        self._global_hint = ov_hint = QLabel("Include material or exclude tools. Higher layers win where shapes overlap.")
-        ov_hint.setWordWrap(True)
-        ov_hint.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
-        lay.addWidget(ov_hint)
-
-        crow = QHBoxLayout()
-        self._channel_group, buttons = self._choice_buttons(
-            crow, channels, lambda channel: self._set_channel(channel, "global"))
-        self._btn_inc, self._btn_exc = buttons.values()
-        self._btn_exc.setText("Exclude")
-        self._btn_inc.setChecked(True)
-        lay.addLayout(crow)
-
-        trow2 = QGridLayout()
         self._tool_group, self._tool_buttons = self._choice_buttons(
-            trow2, tools, lambda tool: self._set_tool(tool, "global"), height=28)
+            header, tools, lambda tool: self._set_tool(tool, "global"))
         self._tool_buttons[ROITool.RECTANGLE].setChecked(True)
-        lay.addLayout(trow2)
+        self._tool_buttons[ROITool.EDIT_MASK].setToolTip(
+            "Drag a region to move it or drag a handle to resize it.")
+        self._tool_buttons[ROITool.BRUSH].setToolTip(
+            "Paint the boundary. Use [ and ] to resize the brush.")
+        header.addWidget(self._full_roi_btn)
+        header.addWidget(self._done_btn)
 
-        crow2 = QHBoxLayout()
-        self._clear_channel_btn = QPushButton("Clear selected")
-        self._clear_channel_btn.setFixedHeight(28)
-        self._clear_channel_btn.clicked.connect(self._clear_channel)
-        crow2.addWidget(self._clear_channel_btn)
-        self._clear_all_btn = QPushButton("Clear both")
-        self._clear_all_btn.setFixedHeight(28)
-        self._clear_all_btn.clicked.connect(self._clear_all)
-        crow2.addWidget(self._clear_all_btn)
-        lay.addLayout(crow2)
-
+        lay.addStretch()
+        # Keep sequence-wide controls accessible while the layer editor scrolls.
+        footer = QWidget()
+        side.addWidget(footer)
+        lay = QVBoxLayout(footer)
+        lay.setContentsMargins(22, 0, 22, 20)
+        lay.setSpacing(10)
         lay.addWidget(self._sep())
         self._stats = QLabel("")
         self._stats.setWordWrap(True)
@@ -413,7 +445,6 @@ class DynamicROIPage(QWidget):
         extra.hide()
         settings.toggled.connect(extra.setVisible)
         lay.addWidget(extra)
-        lay.addStretch()
         lay = QVBoxLayout(extra)
         lay.setContentsMargins(0, 0, 0, 0)
         self._interpolate = QCheckBox("Interpolate frame drawings")
@@ -421,38 +452,24 @@ class DynamicROIPage(QWidget):
         lay.addWidget(self._interpolate)
         self._tracking = QComboBox()
         self._tracking.addItem("Independent masks", "Independent")
-        self._tracking.addItem("Smart · optical flow", "Smart")
         self._tracking.addItem("Live centre checks", "Legacy")
         lay.addWidget(self._tracking)
-        self._boundary = QComboBox()
-        for label, fraction in [("Truncated · 30% minimum", .30),
-                                ("Truncated · 50% minimum", .50),
-                                ("Strict · full subset", 1.)]:
-            self._boundary.addItem(label, fraction)
-        lay.addWidget(self._boundary)
         cont = FooterButton("Review sequence  →")
         note = QLabel()
         note.setWordWrap(True)
         lay.addWidget(note)
-        lay.addStretch()
 
         def describe():
             legacy = self._tracking.currentData() == "Legacy"
-            self._boundary.setVisible(not legacy)
             cont.setText("Continue  →" if legacy else "Review sequence  →")
             note.setText("Live centre checks. CUDA available if installed." if legacy else
-                         "Check both frames on CPU. Review masks before analysis.")
-            self._options["track"].setVisible(self._tracking.currentData() != "Smart")
+                         "Review masks before analysis. Both frames are checked.")
         self._tracking.currentIndexChanged.connect(describe)
         describe()
         cont.clicked.connect(self._on_continue)
         top_lay.addWidget(cont)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(_PANEL_W)
-        scroll.setWidget(right)
-        body_lay.addWidget(scroll)
+        body_lay.addWidget(right)
         root.addWidget(body, 1)
 
         # Familiar video-player transport along the bottom.
@@ -495,6 +512,156 @@ class DynamicROIPage(QWidget):
         transport_lay.addWidget(self._frame_lbl)
         root.addWidget(transport)
 
+    def _build_paint_panel(self):
+        self._paint_panel = panel = QWidget()
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        box.addLayout(row)
+        self._paint_group, self._paint_buttons = self._choice_buttons(
+            row, [(name, kind) for kind, (name, _) in _PAINT.items()], self._set_paint_class)
+        for kind, button in self._paint_buttons.items():
+            rgb = "rgb({},{},{})".format(*_PAINT[kind][1])
+            button.setStyleSheet(_CHOICE_STYLE + f"QPushButton {{border-bottom: 3px solid {rgb};}}"
+                                 f"QPushButton:checked {{background:{rgb}; color:#0b1620; border-color:{rgb};}}")
+            button.setToolTip(f"Paint {_PAINT[kind][0].lower()} strokes.  Shortcut: {kind}")
+        self._paint_buttons[1].setChecked(True)
+        row = QHBoxLayout()
+        box.addLayout(row)
+        row.addWidget(QLabel("Brush"))
+        self._paint_size = QSlider(Qt.Orientation.Horizontal)
+        self._paint_size.setRange(2, 60)
+        self._paint_size.setValue(self._paint_brush)
+        self._paint_size.setToolTip("Brush size on screen. Shortcut: [ and ]. Zoom in for a finer stroke.")
+        self._paint_size.valueChanged.connect(self._canvas.set_brush_radius)
+        self._canvas.brush_resized.connect(self._brush_resized)
+        row.addWidget(self._paint_size, 1)
+        row = QHBoxLayout()
+        box.addLayout(row)
+        self._paint_clear = QPushButton("Clear strokes here")
+        self._paint_clear.setToolTip("Remove every stroke painted on this frame.")
+        self._paint_clear.clicked.connect(self._clear_strokes)
+        row.addWidget(self._paint_clear)
+        tool_shape = QPushButton("Draw tool shape")
+        tool_shape.setToolTip("Outline the tool once. That area is excluded on every frame,\n"
+                              "which removes leftovers along the tool edge.")
+        tool_shape.clicked.connect(lambda: self._start_cut(name="Tool", tool=ROITool.POLYGON))
+        row.addWidget(tool_shape)
+        self._paint_hint = QLabel()
+        self._paint_hint.setWordWrap(True)
+        self._paint_hint.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
+        box.addWidget(self._paint_hint)
+        return panel
+
+    def _painting(self):
+        return bool(self._edit_scope == "global" and self._layers
+                    and self._layers[self._active_layer].get("config", {}).get("method") == "Paint")
+
+    def _start_paint(self):
+        """Select the paint layer, adding it below other masks so their edits still apply."""
+        if self._canvas._image_arr is None:
+            return
+        self._flush_active_channel()
+        self._pause_playback()
+        index = next((i for i, layer in enumerate(self._layers)
+                      if layer.get("config", {}).get("method") == "Paint"), None)
+        if index is None:
+            self._append_mask("Material")
+            self._layers.insert(0, self._layers.pop())
+            self._layers[0]["config"] = dict(id=uuid.uuid4().hex, method="Paint", strokes={},
+                                             operation=self._paint_operation())
+            index = 0
+        self._show_layer(index)
+        self._rebuild_stack()
+        self._view.setCurrentIndex(1)
+        self._refresh()
+
+    def _paint_operation(self):
+        from strainx.core.roi_layers import starts_with_static_roi
+        # Adding to a stack that already starts full would keep everything.
+        return "Intersect" if starts_with_static_roi(self._wizard.analysis) else "Include"
+
+    def _strokes(self):
+        return self._layers[self._active_layer]["config"].setdefault("strokes", {})
+
+    def _stroke_labels(self):
+        from strainx.core.roi_paint import decode_labels
+        return decode_labels(self._strokes().get(str(self._preview_frame)), self._canvas._image_arr.shape)
+
+    def _store_strokes(self, labels):
+        from strainx.core.roi_paint import encode_labels
+        key = str(self._preview_frame)
+        if labels.any():
+            self._strokes()[key] = encode_labels(labels)
+        else:
+            self._strokes().pop(key, None)
+
+    def _clear_strokes(self):
+        if self._painting() and self._strokes().pop(str(self._preview_frame), None):
+            self._load_active_channel()
+            self._refresh()
+
+    def _set_paint_class(self, kind):
+        if not self._painting():
+            return
+        self._paint_class = kind
+        self._paint_buttons[kind].setChecked(True)
+        self._load_active_channel()
+        self._set_drawing_colors()
+        if self._tool == ROITool.ERASE:
+            self._set_tool(ROITool.BRUSH)
+        self._render_preview()
+
+    def _brush_resized(self, radius):
+        if self._shape_brush is None:
+            return
+        self._paint_brush = radius
+        self._paint_size.blockSignals(True)
+        self._paint_size.setValue(radius)
+        self._paint_size.blockSignals(False)
+
+    def _sync_brush(self):
+        """Painting needs a much finer brush than editing a boundary does."""
+        if self._painting() and self._shape_brush is None:
+            self._shape_brush = self._canvas._erase_radius
+            self._canvas.set_brush_radius(self._paint_brush)
+        elif not self._painting() and self._shape_brush is not None:
+            size, self._shape_brush = self._shape_brush, None
+            self._canvas.set_brush_radius(size)
+
+    def _paint_status(self):
+        from strainx.core.roi_paint import painted_classes
+        strokes = self._strokes()
+        found = painted_classes(strokes, self._canvas._image_arr.shape)
+        if 1 not in found or len(found) < 2:
+            missing = "Material" if 1 not in found else "Air, and Tool if it is visible"
+            return f"Paint a few strokes on {missing} to start."
+        frames = ", ".join(sorted(strokes, key=int))
+        return (f"Strokes on frame {frames}. Scrub to another frame and add a stroke "
+                "wherever the mask is wrong.")
+
+    def _editing_boundary(self):
+        return bool(self._layers and not self._painting() and id(self._layers[self._active_layer]) in self._editing_boundaries)
+
+    def _edit_boundary(self):
+        self._pause_playback()
+        self._pick_layer.setChecked(False)
+        self._editing_boundaries.add(id(self._layers[self._active_layer]))
+        self._view.setCurrentIndex(1)
+        self._set_tool(ROITool.EDIT_MASK)
+
+    def _finish_boundary(self):
+        self._canvas.finish_active_shape()
+        self._flush_active_channel()
+        if not (self._include.any() or self._exclude.any() or self._keyed()):
+            self._stats.setText("Draw a boundary or choose Full ROI before clicking Done.")
+            return
+        self._editing_boundaries.discard(id(self._layers[self._active_layer]))
+        self._canvas.set_tool(ROITool.NONE)
+        self._load_active_channel()
+        self._sync_scope_controls()
+        self._refresh()
+
     def _whole(self):
         roi = self._wizard.analysis.roi_mask
         if roi is None:
@@ -520,6 +687,7 @@ class DynamicROIPage(QWidget):
             layer["config"]["id"] = uuid.uuid4().hex
         self._layers.insert(self._active_layer+1, layer)
         self._show_layer(self._active_layer+1)
+        self._view.setCurrentIndex(1)
         self._rebuild_stack()
         self._refresh()
 
@@ -565,9 +733,9 @@ class DynamicROIPage(QWidget):
 
     def _context_controls(self):
         method = self._method.currentText()
-        manual = method == "Manual"
-        self._mask_options.setVisible(not manual)
-        self._mask_extra.setVisible(not manual and self._mask_options.isChecked())
+        optional = method not in ("Manual", "Paint")
+        self._mask_options.setVisible(optional)
+        self._mask_extra.setVisible(optional and self._mask_options.isChecked())
         self._sync_key_controls()
         auto = method in ("Contrast","Hybrid","Edge Detection")
         self._options["weight"].setVisible(method == "Hybrid")
@@ -584,8 +752,10 @@ class DynamicROIPage(QWidget):
             self._upper.setMinimum(self._level.value())
         else:
             self._upper.setMinimum(0)
-        self._level.setVisible(method!="Manual")
-        self._level_label.setVisible(method!="Manual")
+        levelled = method not in ("Manual", "Paint")
+        self._level.setVisible(levelled)
+        self._level_label.setVisible(levelled)
+        self._paint_panel.setVisible(method == "Paint")
         prefix = {"Colour":"ΔE ", "Motion":"Change ", "GrabCut":"Inset ", "Intensity":"Lower "}.get(method,"")
         auto_selected = auto and self._automatic.isChecked()
         self._level_label.setText("Otsu" if auto_selected else prefix+str(self._level.value())+("" if method=="Colour" else "%"))
@@ -600,8 +770,6 @@ class DynamicROIPage(QWidget):
         cfg = self._layers[self._active_layer].get("config", {})
         count = len(cfg.get("keys", {}))
         enabled = self._use_keys.isChecked() and self._method.currentText() != "Manual"
-        self._key_btn.setVisible(enabled)
-        self._clear_key_btn.setVisible(enabled)
         self._clear_key_btn.setEnabled(enabled and count > 0)
         self._key_btn.setEnabled(enabled and bool(self._include.any() or self._exclude.any()))
         self._key_btn.setText(f"Save shape here ({count} keys)")
@@ -617,6 +785,11 @@ class DynamicROIPage(QWidget):
             self._operation.setCurrentText("Intersect")
             self._operation.blockSignals(False)
         cfg = layer.setdefault("config", {"id":uuid.uuid4().hex})
+        paint_changed = (cfg.get("method") == "Paint") != (self._method.currentText() == "Paint")
+        if paint_changed and self._method.currentText() == "Paint":
+            self._operation.blockSignals(True)
+            self._operation.setCurrentText(self._paint_operation())
+            self._operation.blockSignals(False)
         if cfg.get("method") != self._method.currentText():
             # Do not carry imported detector-specific filters into a different method.
             for key in ("frame_thresholds", "use_samples", "low_contrast", "side_seed",
@@ -639,11 +812,12 @@ class DynamicROIPage(QWidget):
             cfg.update(invert=False, fill=False, minimum=0, closing=0, fraction=0, track=False)
         if cfg["method"] not in ("Contrast", "Hybrid", "Edge Detection"):
             cfg["hysteresis"] = False
+        if paint_changed:
+            # The canvas switches between a boundary and per-frame strokes.
+            self._show_layer(self._active_layer)
+            self._view.setCurrentIndex(1)
         self._context_controls()
         self._sync_scope_controls()
-        self._operation.show()
-        self._btn_inc.hide()
-        self._btn_exc.hide()
         if not self._refresh_timer.isActive():
             self._set_drawing_colors()
         self._refresh_timer.start()
@@ -663,7 +837,13 @@ class DynamicROIPage(QWidget):
     def _sync_stack(self):
         fixed = self._edit_scope == "global" and bool(self._layers)
         self._view.setEnabled(fixed or self._edit_scope == "frame")
-        self._properties.setVisible(fixed)
+        editing = self._editing_boundary()
+        self._properties.setVisible(fixed and not editing)
+        self._global_title.setVisible(fixed and not editing)
+        self._boundary_bar.setVisible(fixed)
+        self._edit_boundary_btn.setVisible(not editing and not self._painting())
+        self._full_roi_btn.setVisible(editing)
+        self._done_btn.setVisible(editing)
         self._stack.blockSignals(True)
         row = len(self._layers)-self._active_layer if fixed else 0
         self._stack.setCurrentRow(row if fixed or self._edit_scope == "frame" else -1)
@@ -687,7 +867,11 @@ class DynamicROIPage(QWidget):
             self._scope_tools[scope] = ROITool.RECTANGLE
 
     def _set_drawing_colors(self):
-        if self._edit_scope == "global" and self._layers and self._layers[self._active_layer].get("config"):
+        self._sync_brush()
+        if self._painting():
+            colour = QColor(*_PAINT[self._paint_class][1], 190)
+            self._canvas.set_roi_colors(colour, colour, clip=False)
+        elif self._edit_scope == "global" and self._layers:
             # The search outline stays visible even where the result is shaded blue.
             self._canvas.set_roi_colors(QColor(0, 0, 0, 0), QColor("#fdd874"), clip=False)
         else:
@@ -711,13 +895,17 @@ class DynamicROIPage(QWidget):
         self._active_layer = index
         self._include, self._exclude = layer["include"], layer["exclude"]
         self._edit_scope = "global"
+        if not (self._painting() or self._include.any() or self._exclude.any() or self._keyed()):
+            self._editing_boundaries.add(id(layer))
         self._choose_existing("global", layer)
         self._channel = self._scope_channels["global"]
+        if self._painting():
+            self._scope_tools["global"] = ROITool.BRUSH
         self._tool = self._scope_tools["global"]
         self._load_controls()
         self._load_active_channel()
         self._set_drawing_colors()
-        self._canvas.set_tool(self._tool)
+        self._canvas.set_tool(self._tool if self._drawing() else ROITool.NONE)
         self._sync_scope_controls()
 
     def _select_row(self, row):
@@ -741,7 +929,7 @@ class DynamicROIPage(QWidget):
             self._load_active_channel()
             self._refresh()
 
-    def _start_cut(self):
+    def _start_cut(self, _checked=False, *, name="Manual cuts", tool=ROITool.BRUSH):
         """Cut through lower masks without destroying the underlying drawings."""
         self._flush_active_channel()
         self._pause_playback()
@@ -750,14 +938,14 @@ class DynamicROIPage(QWidget):
             self._set_channel("exclude", "frame")
         else:
             layer = self._layers[-1] if self._layers else None
-            if (layer is None or layer["name"] != "Manual cuts" or layer.get("config")
+            if (layer is None or layer["name"] != name or layer.get("config")
                     or not layer["enabled"] or layer["include"].any()):
-                self._append_mask("Manual cuts")
+                self._append_mask(name)
             self._scope_channels["global"] = "exclude"
             self._show_layer(len(self._layers)-1)
             self._rebuild_stack()
-        self._set_tool(ROITool.BRUSH)
-        self._view.setCurrentIndex(0)
+        self._set_tool(tool)
+        self._view.setCurrentIndex(1)
         self._refresh()
 
     def _append_mask(self, name):
@@ -771,9 +959,13 @@ class DynamicROIPage(QWidget):
         name, ok = QInputDialog.getText(self, "New mask", "Mask name", text=f"Dynamic mask {len(self._layers)+1}")
         if ok and name.strip():
             self._flush_active_channel()
+            self._pause_playback()
+            self._scope_channels["global"] = "include"
+            self._scope_tools["global"] = ROITool.RECTANGLE
             self._append_mask(name.strip())
             self._show_layer(len(self._layers)-1)
             self._rebuild_stack()
+            self._view.setCurrentIndex(1)
             self._refresh()
 
     def _rename_layer(self):
@@ -794,7 +986,7 @@ class DynamicROIPage(QWidget):
 
     def _remove_layer(self):
         if self._layers:
-            self._layers.pop(self._active_layer)
+            self._editing_boundaries.discard(id(self._layers.pop(self._active_layer)))
             self._show_layer(min(self._active_layer, len(self._layers)-1))
             self._rebuild_stack()
             self._refresh()
@@ -808,17 +1000,12 @@ class DynamicROIPage(QWidget):
             button = QPushButton(label)
             button.setCheckable(True)
             button.setFixedHeight(height)
-            button.setMinimumWidth(0)
-            button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setStyleSheet(_CHOICE_STYLE)
+            button.setMinimumWidth(button.sizeHint().width() + 6)
             button.clicked.connect(lambda _checked, value=value: callback(value))
             group.addButton(button)
-            if isinstance(layout, QGridLayout):
-                row, col = divmod(len(buttons), 2)
-                layout.addWidget(button, row, col)
-                layout.setColumnStretch(col, 1)
-            else:
-                layout.addWidget(button)
+            layout.addWidget(button)
             buttons[value] = button
         return group, buttons
 
@@ -867,9 +1054,9 @@ class DynamicROIPage(QWidget):
         add("frame_mode", "F", lambda: self._activate_scope("frame"),
             (self._frame_override_lbl,))
         add("include", "I", lambda: self._set_channel("include"),
-            (self._btn_inc, self._frame_btn_inc))
+            (self._operation, self._frame_btn_inc))
         add("exclude", "X", lambda: self._set_channel("exclude"),
-            (self._btn_exc, self._frame_btn_exc))
+            (self._operation, self._frame_btn_exc))
         for name, keys, tool in (
                 ("edit_mask", "M", ROITool.EDIT_MASK),
                 ("rectangle", "R", ROITool.RECTANGLE),
@@ -878,6 +1065,8 @@ class DynamicROIPage(QWidget):
                 ("erase", "E", ROITool.ERASE)):
             add(name, keys, lambda t=tool: self._set_tool(t),
                 (self._tool_buttons[tool], self._frame_tool_buttons[tool]))
+        for kind, (name, _) in _PAINT.items():
+            add(f"paint_{name.lower()}", str(kind), lambda k=kind: self._set_paint_class(k))
         add("reset_zoom", "Ctrl+0", self._canvas_fit_image,
             (self._reset_view_btn,))
 
@@ -907,12 +1096,19 @@ class DynamicROIPage(QWidget):
 
     def on_enter(self) -> None:
         a = self._wizard.analysis
+        self._editing_boundaries.clear()
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._undo_btn.setEnabled(False)
         saved = getattr(a, "approved_masks", None)
+        # Only offer the old optical-flow mode when reopening such a sequence.
+        smart = self._tracking.findData("Smart")
+        if getattr(saved, "mode", None) == "Smart":
+            if smart < 0:
+                self._tracking.addItem("Saved tracking", "Smart")
+        elif smart >= 0:
+            self._tracking.removeItem(smart)
         self._tracking.setCurrentIndex(max(0, self._tracking.findData(getattr(saved, "mode", "Independent"))))
-        self._boundary.setCurrentIndex(max(0, self._boundary.findData(getattr(saved, "support", .30))))
         calibration = a.strain_reference_image()
         if calibration is None:
             return
@@ -968,6 +1164,7 @@ class DynamicROIPage(QWidget):
         self._flush_active_channel()
         self._commit_to_analysis()
         self._layers = []
+        self._editing_boundaries.clear()
         self._discard_layers()
         self._engine = None
         self._decision_overlay = None
@@ -995,7 +1192,7 @@ class DynamicROIPage(QWidget):
         if image is not None:
             self._canvas.set_image(image, keep_view=True)
         self._load_frame_controls()
-        if self._edit_scope == "frame" or self._keyed():
+        if self._edit_scope == "frame" or self._keyed() or self._painting():
             self._load_active_channel()
         if self._refresh_timer.isActive():
             self._refresh()
@@ -1046,11 +1243,14 @@ class DynamicROIPage(QWidget):
         return mask
 
     def _keyed(self):
-        return (self._edit_scope == "global" and self._layers
+        return (self._edit_scope == "global" and self._layers and not self._painting()
                 and self._layers[self._active_layer].get("config", {}).get("keys"))
 
+    def _drawing(self):
+        return self._editing_boundary() or self._painting()
+
     def _flush_active_channel(self) -> None:
-        if self._keyed():
+        if self._keyed() or self._painting():
             return
         current = self._canvas.roi_mask
         if current is None:
@@ -1067,6 +1267,8 @@ class DynamicROIPage(QWidget):
         if self._keyed():
             from strainx.core.roi_layers import geometry
             target = geometry(self._layers[self._active_layer], self._preview_frame)
+        elif self._painting():
+            target = self._stroke_labels() == self._paint_class
         if (target is not None and target.any()
                 and (self._edit_scope == "frame" or not self._layers or self._layers[self._active_layer]["enabled"])):
             self._canvas.set_roi_mask(target)
@@ -1092,7 +1294,7 @@ class DynamicROIPage(QWidget):
         self._tool = self._scope_tools[scope]
         self._load_active_channel()
         self._set_drawing_colors()
-        self._canvas.set_tool(self._tool)
+        self._canvas.set_tool(self._tool if scope == "frame" or not self._layers or self._drawing() else ROITool.NONE)
         self._sync_scope_controls()
         if force:
             self._refresh()
@@ -1109,8 +1311,6 @@ class DynamicROIPage(QWidget):
         self._global_mode_btn.setChecked(global_active)
         self._frame_override_lbl.setChecked(frame_active)
 
-        self._btn_inc.setChecked(self._scope_channels["global"] == "include")
-        self._btn_exc.setChecked(self._scope_channels["global"] == "exclude")
         self._frame_btn_inc.setChecked(
             self._scope_channels["frame"] == "include")
         self._frame_btn_exc.setChecked(
@@ -1120,32 +1320,13 @@ class DynamicROIPage(QWidget):
         for candidate, button in self._frame_tool_buttons.items():
             button.setChecked(self._scope_tools["frame"] == candidate)
 
-        global_widgets = (
-            self._btn_inc, self._btn_exc, *self._tool_buttons.values(),
-            self._clear_channel_btn, self._clear_all_btn,
-        )
-        for widget in global_widgets:
-            widget.setEnabled(global_active)
-            widget.setVisible(global_active)
-        self._global_hint.setText(
-            "Drag a region to move it. Drag a handle to resize. Ctrl+Z undoes the edit."
-            if self._tool == ROITool.EDIT_MASK else
-            "Draw to add to this mask. Choose Edit to move or resize a region.")
-        if global_active and self._layers and self._layers[self._active_layer].get("config"):
-            self._btn_inc.hide()
-            self._btn_exc.hide()
-        if global_active and self._layers:
-            self._operation.setVisible(bool(self._layers[self._active_layer].get("config")))
-        configured = bool(self._layers and self._layers[self._active_layer].get("config"))
-        self._clear_channel_btn.setVisible(global_active and not configured)
-        self._clear_all_btn.setText("Clear drawing" if configured else "Clear both")
-        self._global_title.setVisible(global_active)
-        self._global_hint.setVisible(global_active)
-        if self._channel == "exclude" and self._tool == ROITool.BRUSH:
-            self._global_hint.setText("Paint to remove. Erase restores the area. Use [ and ] to resize the brush.")
-        if global_active and self._layers and self._layers[self._active_layer].get("config"):
-            if self._method.currentText() != "Manual":
-                self._global_hint.setText("Draw the search area. Yellow outlines the drawing. Use Selected mask to check detection.")
+        drawing = global_active and self._drawing()
+        for button in self._tool_buttons.values():
+            button.setVisible(drawing)
+            button.setEnabled(drawing)
+        if self._painting():
+            # Strokes are repainted, not dragged.
+            self._tool_buttons[ROITool.EDIT_MASK].hide()
 
         frame_widgets = (
             self._frame_btn_inc, self._frame_btn_exc,
@@ -1175,22 +1356,18 @@ class DynamicROIPage(QWidget):
         return not bool(self._future_overrides[max(starts)].get("reset", False))
 
     def _set_channel(self, chan: str, scope: Optional[str] = None) -> None:
-        """Swap the active editor's include/exclude channel."""
+        """Set the finished mask operation or switch frame drawing channels."""
         target_scope = scope or self._edit_scope
         if target_scope != self._edit_scope:
             self._activate_scope(target_scope)
+        if self._edit_scope == "global":
+            if self._layers and not self._editing_boundary():
+                self._operation.setCurrentText(chan.capitalize())
+            return
         self._pause_playback()
         self._flush_active_channel()
-        if (self._edit_scope == "global" and self._layers and
-                self._layers[self._active_layer].get("config")):
-            self._operation.setCurrentText(chan.capitalize())
-            return
         self._channel = chan
-        self._scope_channels[self._edit_scope] = chan
-        if self._edit_scope == "global" and self._layers:
-            self._loading = True
-            self._operation.setCurrentText(chan.capitalize())
-            self._loading = False
+        self._scope_channels["frame"] = chan
         self._load_active_channel()
         self._set_drawing_colors()
         self._canvas.set_tool(self._tool)
@@ -1202,6 +1379,11 @@ class DynamicROIPage(QWidget):
             self._activate_scope(scope or "global")
         if self._edit_scope == "global" and not self._layers and self._canvas._image_arr is not None:
             return
+        if self._painting():
+            if tool == ROITool.EDIT_MASK:
+                return
+        elif self._edit_scope == "global" and self._layers:
+            self._editing_boundaries.add(id(self._layers[self._active_layer]))
         self._tool = tool
         self._scope_tools[self._edit_scope] = tool
         self._canvas.set_tool(tool)
@@ -1213,6 +1395,13 @@ class DynamicROIPage(QWidget):
         if self._edit_scope == "global" and self._layers and not self._layers[self._active_layer]["enabled"]:
             self._layers[self._active_layer]["enabled"] = True
             self._rebuild_stack()
+        if self._painting():
+            labels = self._stroke_labels()
+            labels[labels == self._paint_class] = 0
+            labels[mask] = self._paint_class
+            self._store_strokes(labels)
+            self._refresh()
+            return
         if self._keyed():
             self._keyed()[str(self._preview_frame)] = base64.b64encode(np.packbits(mask)).decode()
             self._refresh()
@@ -1228,26 +1417,6 @@ class DynamicROIPage(QWidget):
                 if other is not None:
                     other[mask & ~target] = False
             target[:] = mask
-        self._refresh()
-
-    def _clear_channel(self) -> None:
-        self._activate_scope("global")
-        target = self._target_mask(create=True)
-        if target is not None:
-            target[:] = False
-        self._canvas.clear_roi()
-        self._refresh()
-
-    def _clear_all(self) -> None:
-        self._activate_scope("global")
-        if self._keyed():
-            self._canvas.clear_roi()
-            self._on_canvas_roi(np.zeros_like(self._include))
-            return
-        for m in (self._include, self._exclude):
-            if m is not None:
-                m[:] = False
-        self._canvas.clear_roi()
         self._refresh()
 
     def _load_frame_controls(self) -> None:
@@ -1492,7 +1661,11 @@ class DynamicROIPage(QWidget):
         self._restoring = True
         try:
             self._frame_slider.setValue(index)
+            editing = self._editing_boundary()
+            self._editing_boundaries.clear()
             self._layers = [restore(x) for x in layers]
+            if editing and self._layers:
+                self._editing_boundaries.add(id(self._layers[min(max(self._active_layer, 0), len(self._layers)-1)]))
             self._show_layer(min(max(self._active_layer, 0), len(self._layers)-1))
             self._rebuild_stack()
             self._frame_overrides = restore(frames)
@@ -1590,6 +1763,13 @@ class DynamicROIPage(QWidget):
             overlay[np.asarray(frame_inc, dtype=bool)] = 6
         if static is not None:
             overlay[~static] = 1
+        painting = self._painting()
+        if painting:
+            # The canvas draws the active class. Show the others beneath it.
+            labels = self._stroke_labels()
+            others = (labels > 0) & (labels != self._paint_class)
+            overlay[others] = 6 + labels[others]
+            self._paint_hint.setText(self._paint_status())
         self._decision_overlay = overlay
         self._canvas.set_result_overlay_indexed(overlay, [
             QColor(0, 0, 0, 0),
@@ -1599,6 +1779,7 @@ class DynamicROIPage(QWidget):
             QColor(16, 185, 129, 130),
             QColor(239, 68, 68, 110),
             QColor(16, 185, 129, 130),
+            *(QColor(*rgb, 190) for _, rgb in _PAINT.values()),
         ])
         denom = np.count_nonzero(static) if static is not None else m.size
         kept = np.count_nonzero(m & static if static is not None else m)
@@ -1606,7 +1787,7 @@ class DynamicROIPage(QWidget):
         self._stats.setText(f"{pct:.1f}% selected inside the analysis ROI")
         if not self._layers and self._edit_scope == "global":
             self._stats.setText(f"{pct:.1f}% selected. Click + Mask to add a layer.")
-        elif not kept and not any(layer["include"].any() or layer["exclude"].any()
+        elif not kept and not painting and not any(layer["include"].any() or layer["exclude"].any()
                                 for layer in self._layers):
             self._stats.setText("Draw a mask or choose Full ROI to get started.")
         if self._layers and self._view.currentIndex() and self._edit_scope == "global":
@@ -1625,13 +1806,25 @@ class DynamicROIPage(QWidget):
             if layer["enabled"] and cfg.get("method") == "Colour" and "lab" not in cfg:
                 self._stats.setText(f"Sample a colour for {layer['name']} before review.")
                 return
+            if layer["enabled"] and cfg.get("method") == "Paint":
+                from strainx.core.roi_paint import ready
+                if not ready(cfg.get("strokes", {}), a.roi_mask.shape):
+                    self._stats.setText(f"Paint Material and Air strokes for {layer['name']} before review.")
+                    return
+                if self._tracking.currentData() == "Legacy":
+                    # No review builds the masks first, so report a problem here.
+                    try:
+                        a.reference_analysis_mask()
+                    except ValueError as exc:
+                        self._stats.setText(str(exc))
+                        return
         mode = self._tracking.currentData()
-        support = self._boundary.currentData()
         masks = getattr(a, "approved_masks", None)
+        support = masks.support if masks is not None else a.params.minimum_support
         if mode != "Legacy" and a.params.dynamic_roi != "None":
             from .roi_review import Review, build_masks
             try:
-                if masks is None or masks.mode != mode or masks.support != support:
+                if masks is None or masks.mode != mode:
                     masks = build_masks(self, a, mode, support)
                 if masks is None:
                     return

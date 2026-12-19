@@ -6,6 +6,19 @@ import threading
 import numpy as np
 
 
+class StaticMasks:
+    """Read-only review view of a fixed ROI without a copy for each frame."""
+    mode = "Static ROI"
+
+    def __init__(self, analysis):
+        self._mask = analysis.roi_mask
+        self.support = analysis.params.minimum_support
+        self.areas = [float(self._mask.any())] * (len(analysis.def_paths) + 1)
+
+    def mask(self, index):
+        return self._mask
+
+
 class MaskTimeline:
     def __init__(self, shape, support=0.30, mode="Independent"):
         self.shape = tuple(shape)

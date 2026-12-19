@@ -31,7 +31,7 @@ _U8_P = C.POINTER(C.c_uint8)
 def _library_candidates() -> list[Path]:
     repository = Path(__file__).resolve().parents[3]
     build = repository / "build" / "native_cuda" / "bin"
-    names = ("strainx_cuda.dll", "libstrainx_cuda.so", "libstrainx_cuda.dylib")
+    names = ("strainx_cuda_23.dll", "strainx_cuda.dll", "libstrainx_cuda.so", "libstrainx_cuda.dylib")
     candidates: list[Path] = []
     override = os.environ.get("STRAINX_CUDA_LIBRARY")
     if override:
@@ -64,6 +64,9 @@ def _configure(lib) -> None:
     lib.strainx_cuda_solver_precompute.argtypes = [
         C.c_void_p, _F64_P, _U8_P, C.c_int, C.c_int]
     lib.strainx_cuda_solver_precompute.restype = C.c_int
+    if hasattr(lib, "strainx_cuda_solver_set_masks"):
+        lib.strainx_cuda_solver_set_masks.argtypes = [C.c_void_p, _U8_P, _U8_P, C.c_double]
+        lib.strainx_cuda_solver_set_masks.restype = C.c_int
     lib.strainx_cuda_solver_ncc.argtypes = [
         C.c_void_p, _F64_P, C.c_int, C.c_double, C.c_double,
         C.POINTER(C.c_double), C.POINTER(C.c_double),
@@ -232,6 +235,20 @@ class NativeCudaSolver:
             raise NativeCudaError(_native_error(self._lib))
         self._initialized = True
         self._current_image = None
+
+    @property
+    def supports_reviewed_masks(self):
+        return hasattr(self._lib, "strainx_cuda_solver_set_masks")
+
+    def set_masks(self, source, destination, support):
+        src, dst = _u8(source), _u8(destination)
+        if src.shape != (self.H, self.W) or dst.shape != src.shape:
+            raise ValueError("Reviewed masks must match the CUDA reference.")
+        if self._lib.strainx_cuda_solver_set_masks(
+                self._handle, src.ctypes.data_as(_U8_P), dst.ctypes.data_as(_U8_P),
+                float(support)) != 0:
+            raise NativeCudaError(_native_error(self._lib))
+        self.valid_mask = src[self.gy_flat, self.gx_flat].astype(bool)
 
     def _outputs(self):
         return tuple(np.empty((self.H, self.W), dtype=np.float64) for _ in range(7))

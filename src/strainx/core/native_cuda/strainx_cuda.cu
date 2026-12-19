@@ -66,6 +66,11 @@ struct Solver {
     double* d_grad_x = nullptr;
     double* d_grad_y = nullptr;
     uint8_t* d_roi_mask = nullptr;
+    uint8_t* d_destination = nullptr;
+    int min_pixels = 0;
+    size_t support_bytes() const {
+        return d_destination ? ((n_pixels + 31) / 32) * sizeof(unsigned) : 0;
+    }
     int* d_grid_x = nullptr;
     int* d_grid_y = nullptr;
     int2* d_offsets = nullptr;
@@ -95,6 +100,7 @@ struct Solver {
         cudaFree(d_current_coeff); d_current_coeff = nullptr;
         cudaFree(d_grad_x); d_grad_x = nullptr;
         cudaFree(d_grad_y); d_grad_y = nullptr;
+        cudaFree(d_destination); d_destination = nullptr;
         cudaFree(d_roi_mask); d_roi_mask = nullptr;
         cudaFree(d_grid_x); d_grid_x = nullptr;
         cudaFree(d_grid_y); d_grid_y = nullptr;
@@ -345,10 +351,50 @@ __device__ void block_accumulate(double* local, int count,
     __syncthreads();
 }
 
+// One bit per disk offset. The same support must be used for both
+// normalizations, the Hessian, the residual, and the rescue search.
+struct Support {
+    const uint8_t* source;
+    const unsigned* bits;
+    __device__ bool contains(int i, int pixel) const {
+        return bits ? (bits[i >> 5] & (1u << (i & 31))) != 0
+                    : (!source || source[pixel]);
+    }
+};
+
+__device__ bool on_material(const uint8_t* mask, int width, int height,
+                            int cx, int cy, int dx, int dy, const double* p) {
+    const int x = __double2int_rn(cx + dx + p[0] + p[2]*dx + p[3]*dy);
+    const int y = __double2int_rn(cy + dy + p[1] + p[4]*dx + p[5]*dy);
+    return x >= 0 && x < width && y >= 0 && y < height && mask[y*width+x];
+}
+
+// Freeze support within an IC-GN solve. Repeat only if the final warp
+// removed pixels. A later pass cannot reintroduce previously rejected pixels.
+__device__ bool restrict_support(unsigned* bits, const uint8_t* source,
+        const uint8_t* destination, int width, int height, int cx, int cy,
+        const int2* offsets, int count, const double* p, bool first) {
+    bool changed = false;
+    for (int base = threadIdx.x & ~31; base < count; base += blockDim.x) {
+        int i = base + (threadIdx.x & 31);
+        const unsigned old = first ? ~0u : bits[base >> 5];
+        bool keep = false;
+        if (i < count && (old & (1u << (i & 31)))) {
+            const int2 d = offsets[i];
+            keep = source[(cy+d.y)*width+cx+d.x] &&
+                   on_material(destination, width, height, cx, cy, d.x, d.y, p);
+        }
+        const unsigned next = __ballot_sync(0xffffffffu, keep);
+        if ((threadIdx.x & 31) == 0) bits[base >> 5] = next;
+        changed |= old != next;
+    }
+    return __syncthreads_or(changed);
+}
+
 __device__ void evaluate_parameters_block(
     const double* reference, const double* current,
     const double* grad_x, const double* grad_y,
-    const uint8_t* roi_mask, double intensity_scale,
+    Support roi_mask, double intensity_scale,
     int height, int width, int center_x, int center_y,
     const int2* offsets, int n_pixels,
     BlockWorkspace* workspace, bool need_b) {
@@ -357,7 +403,7 @@ __device__ void evaluate_parameters_block(
         const double dx = offsets[i].x, dy = offsets[i].y;
         const int ref_idx = (center_y + offsets[i].y) * width +
                             center_x + offsets[i].x;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         first[5] += 1.0;
         const double x = center_x + dx + workspace->p[0] +
                          workspace->p[2] * dx + workspace->p[3] * dy;
@@ -402,7 +448,7 @@ __device__ void evaluate_parameters_block(
         const double dx = offsets[i].x, dy = offsets[i].y;
         const int ref_idx = (center_y + offsets[i].y) * width +
                             center_x + offsets[i].x;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         const double x = center_x + dx + workspace->p[0] +
                          workspace->p[2] * dx + workspace->p[3] * dy;
         const double y = center_y + dy + workspace->p[1] +
@@ -427,7 +473,7 @@ __device__ void evaluate_parameters_block(
         const int dx_i = offsets[i].x, dy_i = offsets[i].y;
         const double dx = dx_i, dy = dy_i;
         const int ref_idx = (center_y + dy_i) * width + center_x + dx_i;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         const double f_norm = (reference[ref_idx] - workspace->ref_mean) /
                               workspace->ref_sigma;
         const double x = center_x + dx + workspace->p[0] +
@@ -458,7 +504,7 @@ __device__ void evaluate_parameters_block(
 
 __device__ double evaluate_translation_bilinear(
     const double* reference, const double* current,
-    const uint8_t* roi_mask, int support,
+    Support roi_mask, int support,
     int height, int width, int center_x, int center_y,
     const int2* offsets, int n_pixels, double translation_u,
     double translation_v, double ref_mean, double ref_sigma,
@@ -467,7 +513,7 @@ __device__ double evaluate_translation_bilinear(
     for (int i = 0; i < n_pixels; ++i) {
         const int ref_idx = (center_y + offsets[i].y) * width +
                             center_x + offsets[i].x;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         const double x = center_x + offsets[i].x + translation_u;
         const double y = center_y + offsets[i].y + translation_v;
         if (reject_out_of_bounds &&
@@ -480,7 +526,7 @@ __device__ double evaluate_translation_bilinear(
     for (int i = 0; i < n_pixels; ++i) {
         const int ref_idx = (center_y + offsets[i].y) * width +
                             center_x + offsets[i].x;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         const double x = center_x + offsets[i].x + translation_u;
         const double y = center_y + offsets[i].y + translation_v;
         const double centered =
@@ -492,7 +538,7 @@ __device__ double evaluate_translation_bilinear(
     for (int i = 0; i < n_pixels; ++i) {
         const int ref_idx = (center_y + offsets[i].y) * width +
                             center_x + offsets[i].x;
-        if (roi_mask && !roi_mask[ref_idx]) continue;
+        if (!roi_mask.contains(i, ref_idx)) continue;
         const double f_norm = (reference[ref_idx] - ref_mean) / ref_sigma;
         const double x = center_x + offsets[i].x + translation_u;
         const double y = center_y + offsets[i].y + translation_v;
@@ -506,7 +552,7 @@ __device__ double evaluate_translation_bilinear(
 
 __device__ void refine_subset(
     const double* reference, const double* current_coeff,
-    const double* grad_x, const double* grad_y, const uint8_t* roi_mask,
+    const double* grad_x, const double* grad_y, Support roi_mask,
     double intensity_scale, int height, int width, int cx, int cy,
     const int2* offsets, int n_pixels, int max_iter, double conv_tol,
     BlockWorkspace& workspace) {
@@ -563,7 +609,7 @@ __global__ void solve_subsets_block_kernel(
     const double* reference, const double* current_raw,
     const double* current_coeff,
     const double* grad_x, const double* grad_y,
-    const uint8_t* roi_mask, double intensity_scale,
+    const uint8_t* source, const uint8_t* destination, int min_pixels, double intensity_scale,
     int height, int width, const int* grid_x, const int* grid_y,
     const int2* offsets, int n_pixels,
     const int* active_indices, const double* initial_parameters, int n_active,
@@ -580,214 +626,236 @@ __global__ void solve_subsets_block_kernel(
         workspace.p[threadIdx.x] = initial_parameters[row * 6 + threadIdx.x];
         result_parameters[row * 6 + threadIdx.x] = workspace.p[threadIdx.x];
     }
-    if (threadIdx.x == 0) {
-        workspace.invalid = 0; workspace.stop = 0;
-        workspace.best_score = CUDART_INF;
-    }
+    extern __shared__ unsigned support_bits[];
     __syncthreads();
-
-    double ref_stats[5] = {0, 0, 0, 0, 0};
-    double local_r_eff = 0.0;
-    for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
-        const int idx = (cy + offsets[i].y) * width + cx + offsets[i].x;
-        if (roi_mask && !roi_mask[idx]) continue;
-        const double value = reference[idx];
-        ref_stats[0] += value;
-        ref_stats[4] += 1.0;
-        local_r_eff = fmax(
-            local_r_eff,
-            hypot(static_cast<double>(offsets[i].x),
-                  static_cast<double>(offsets[i].y)));
-        if (value <= (12.0 / 255.0) * intensity_scale ||
-            value >= (250.0 / 255.0) * intensity_scale) {
-            ref_stats[1] += 1.0;
-            ref_stats[2] += offsets[i].x;
-            ref_stats[3] += offsets[i].y;
-        }
-    }
-    block_accumulate(ref_stats, 5, &workspace);
-    workspace.rescue_scores[threadIdx.x] = local_r_eff;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        workspace.support = static_cast<int>(workspace.sums[4]);
-        workspace.r_eff = 1.0;
-        for (int lane = 0; lane < blockDim.x; ++lane)
-            workspace.r_eff = fmax(workspace.r_eff,
-                                   workspace.rescue_scores[lane]);
-        // A circular subset centred at a rectangular ROI corner retains about
-        // one quarter of its pixels. Do not silently skip that displayed ROI
-        // candidate before correlation; CPU uses the same 20% support floor.
-        workspace.invalid = workspace.support < 6 ||
-                            workspace.support < 0.20 * n_pixels;
-        workspace.ref_mean = workspace.support > 0
-            ? workspace.sums[0] / workspace.support : 0.0;
-        const double count = workspace.sums[1];
-        if (!workspace.invalid && count > 0.0) {
-            const double fraction = count / workspace.support;
-            const double asymmetry = hypot(workspace.sums[2] / count,
-                                            workspace.sums[3] / count) /
-                                     workspace.r_eff *
-                                     fraction * 4.0;
-            workspace.invalid |= fraction > 0.12 || asymmetry > 0.35;
-        }
-    }
-    __syncthreads();
-    double sigma_local[1] = {0.0};
-    for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
-        const int idx = (cy + offsets[i].y) * width + cx + offsets[i].x;
-        if (roi_mask && !roi_mask[idx]) continue;
-        const double centered = reference[idx] - workspace.ref_mean;
-        sigma_local[0] += centered * centered;
-    }
-    block_accumulate(sigma_local, 1, &workspace);
-    if (threadIdx.x == 0) {
-        workspace.ref_sigma = sqrt(fmax(workspace.sums[0], 1e-24));
-        workspace.invalid |= !(workspace.ref_sigma > 1e-12);
-    }
-    __syncthreads();
-    if (workspace.invalid) {
+    if (destination)
+        restrict_support(support_bits, source, destination, width, height,
+                         cx, cy, offsets, n_pixels, workspace.p, true);
+    const Support roi_mask{source, destination ? support_bits : nullptr};
+    for (int pass = 0; pass < 4; ++pass) {
         if (threadIdx.x == 0) {
-            result_accepted[row] = 0; result_correlation[row] = CUDART_INF;
-        }
-        return;
-    }
-
-    double correction_local[12] = {};
-    for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
-        const int dx = offsets[i].x, dy = offsets[i].y;
-        const int idx = (cy + dy) * width + cx + dx;
-        if (roi_mask && !roi_mask[idx]) continue;
-        const double fn = (reference[idx] - workspace.ref_mean) / workspace.ref_sigma;
-        double raw[6]; raw_jacobian(grad_x[idx], grad_y[idx], dx, dy, raw);
-        for (int k = 0; k < 6; ++k) {
-            correction_local[k] += fn * raw[k];
-            correction_local[k + 6] += raw[k];
-        }
-    }
-    block_accumulate(correction_local, 12, &workspace);
-    if (threadIdx.x < 6) {
-        workspace.correction[threadIdx.x] = workspace.sums[threadIdx.x];
-        workspace.raw_mean[threadIdx.x] = workspace.sums[threadIdx.x + 6] / workspace.support;
-    }
-    __syncthreads();
-
-    double hessian_local[36];
-    for (int k = 0; k < 36; ++k) hessian_local[k] = 0.0;
-    for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
-        const int dx = offsets[i].x, dy = offsets[i].y;
-        const int idx = (cy + dy) * width + cx + dx;
-        if (roi_mask && !roi_mask[idx]) continue;
-        const double fn = (reference[idx] - workspace.ref_mean) / workspace.ref_sigma;
-        double raw[6], sd[6]; raw_jacobian(grad_x[idx], grad_y[idx], dx, dy, raw);
-        for (int k = 0; k < 6; ++k)
-            sd[k] = (raw[k] - workspace.raw_mean[k] - fn * workspace.correction[k]) / workspace.ref_sigma;
-        for (int a = 0; a < 6; ++a)
-            for (int b = 0; b < 6; ++b)
-                hessian_local[a * 6 + b] += sd[a] * sd[b];
-    }
-    block_accumulate(hessian_local, 36, &workspace);
-    if (threadIdx.x == 0) {
-        for (int k = 0; k < 36; ++k) workspace.hessian[k] = workspace.sums[k];
-        for (int k = 0; k < 6; ++k) workspace.hessian[k * 6 + k] += 1e-6;
-        workspace.invalid = !invert_6x6(workspace.hessian, workspace.inverse);
-    }
-    __syncthreads();
-    if (workspace.invalid) {
-        if (threadIdx.x == 0) {
-            result_accepted[row] = 0; result_correlation[row] = CUDART_INF;
-        }
-        return;
-    }
-
-    // Keep the propagated/warm parameters as the safety anchor. The former
-    // CuPy path overwrote this after integer rescue, allowing an R-pixel rescue
-    // plus another full IC-GN jump to pass as a small local correction. The
-    // cumulative gate below must measure motion from the estimate supplied by
-    // the wavefront, not from a rescued alias.
-    if (threadIdx.x < 6)
-        workspace.start[threadIdx.x] = workspace.p[threadIdx.x];
-    __syncthreads();
-
-    if (threadIdx.x < 6) workspace.best[threadIdx.x] = workspace.p[threadIdx.x];
-    if (threadIdx.x == 0) workspace.best_score = CUDART_INF;
-    __syncthreads();
-    refine_subset(reference, current_coeff, grad_x, grad_y, roi_mask,
-                  intensity_scale, height, width, cx, cy, offsets, n_pixels,
-                  max_iter, conv_tol, workspace);
-    const double limit = spacing + 1.0;
-    const bool direct_accepted = workspace.best_score < corr_cutoff &&
-        fabs(workspace.best[0] - workspace.start[0]) < limit &&
-        fabs(workspace.best[1] - workspace.start[1]) < limit;
-    if (!direct_accepted && rescue_radius > 0) {
-        if (threadIdx.x < 6) workspace.p[threadIdx.x] = workspace.start[threadIdx.x];
-        __syncthreads();
-        // Keep the former CuPy rescue scoring semantics: score only the
-        // translational part of the propagated guess with bilinear interpolation
-        // on the raw current image. Search only poor guesses, and reject
-        // off-frame search candidates (the trigger score itself remains mirrored).
-        if (threadIdx.x == 0) {
-            workspace.score = evaluate_translation_bilinear(
-                reference, current_raw, roi_mask, workspace.support,
-                height, width, cx, cy, offsets, n_pixels,
-                workspace.p[0], workspace.p[1], workspace.ref_mean,
-                workspace.ref_sigma, false);
+            workspace.invalid = 0; workspace.stop = 0;
+            workspace.best_score = CUDART_INF;
         }
         __syncthreads();
-        if (workspace.score > 0.25) {
-            const int side = 2 * rescue_radius + 1;
-            const int candidates = side * side;
-            double local_best = CUDART_INF;
-            int local_candidate = candidates;
-            for (int candidate = threadIdx.x; candidate < candidates;
-                 candidate += blockDim.x) {
-                const int du = candidate % side - rescue_radius;
-                const int dv = candidate / side - rescue_radius;
-                const double score = evaluate_translation_bilinear(
-                    reference, current_raw, roi_mask, workspace.support,
-                    height, width, cx, cy, offsets, n_pixels,
-                    workspace.p[0] + du, workspace.p[1] + dv,
-                    workspace.ref_mean, workspace.ref_sigma, true);
-                if (score < local_best ||
-                    (score == local_best && candidate < local_candidate)) {
-                    local_best = score;
-                    local_candidate = candidate;
-                }
+
+        double ref_stats[5] = {0, 0, 0, 0, 0};
+        double local_r_eff = 0.0;
+        for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
+            const int idx = (cy + offsets[i].y) * width + cx + offsets[i].x;
+            if (!roi_mask.contains(i, idx)) continue;
+            const double value = reference[idx];
+            ref_stats[0] += value;
+            ref_stats[4] += 1.0;
+            local_r_eff = fmax(
+                local_r_eff,
+                hypot(static_cast<double>(offsets[i].x),
+                      static_cast<double>(offsets[i].y)));
+            if (value <= (12.0 / 255.0) * intensity_scale ||
+                value >= (250.0 / 255.0) * intensity_scale) {
+                ref_stats[1] += 1.0;
+                ref_stats[2] += offsets[i].x;
+                ref_stats[3] += offsets[i].y;
             }
-            workspace.rescue_scores[threadIdx.x] = local_best;
-            workspace.rescue_candidates[threadIdx.x] = local_candidate;
-            __syncthreads();
+        }
+        block_accumulate(ref_stats, 5, &workspace);
+        workspace.rescue_scores[threadIdx.x] = local_r_eff;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            workspace.support = static_cast<int>(workspace.sums[4]);
+            workspace.r_eff = 1.0;
+            for (int lane = 0; lane < blockDim.x; ++lane)
+                workspace.r_eff = fmax(workspace.r_eff,
+                                       workspace.rescue_scores[lane]);
+            // A circular subset centred at a rectangular ROI corner retains about
+            // one quarter of its pixels. Do not silently skip that displayed ROI
+            // candidate before correlation; CPU uses the same 20% support floor.
+            workspace.invalid = workspace.support < 6 ||
+                                workspace.support < (destination ? min_pixels : 0.20 * n_pixels);
+            workspace.ref_mean = workspace.support > 0
+                ? workspace.sums[0] / workspace.support : 0.0;
+            const double count = workspace.sums[1];
+            if (!workspace.invalid && count > 0.0) {
+                const double fraction = count / workspace.support;
+                const double asymmetry = hypot(workspace.sums[2] / count,
+                                                workspace.sums[3] / count) /
+                                         workspace.r_eff *
+                                         fraction * 4.0;
+                workspace.invalid |= fraction > 0.12 || asymmetry > 0.35;
+            }
+        }
+        __syncthreads();
+        double sigma_local[1] = {0.0};
+        for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
+            const int idx = (cy + offsets[i].y) * width + cx + offsets[i].x;
+            if (!roi_mask.contains(i, idx)) continue;
+            const double centered = reference[idx] - workspace.ref_mean;
+            sigma_local[0] += centered * centered;
+        }
+        block_accumulate(sigma_local, 1, &workspace);
+        if (threadIdx.x == 0) {
+            workspace.ref_sigma = sqrt(fmax(workspace.sums[0], 1e-24));
+            workspace.invalid |= !(workspace.ref_sigma > 1e-12);
+        }
+        __syncthreads();
+        if (workspace.invalid) {
             if (threadIdx.x == 0) {
-                double best_score = workspace.score;
-                int best_candidate = candidates;
-                for (int lane = 0; lane < blockDim.x; ++lane) {
-                    const double score = workspace.rescue_scores[lane];
-                    const int candidate = workspace.rescue_candidates[lane];
-                    if (score < best_score ||
-                        (score == best_score && best_candidate < candidates &&
-                         candidate < best_candidate)) {
-                        best_score = score;
-                        best_candidate = candidate;
-                    }
-                }
-                if (best_candidate < candidates) {
-                    const int du = best_candidate % side - rescue_radius;
-                    const int dv = best_candidate / side - rescue_radius;
-                    workspace.p[0] += du;
-                    workspace.p[1] += dv;
-                    if (!warm_start && hypot(static_cast<double>(du),
-                                             static_cast<double>(dv)) > 4.0)
-                        for (int k = 2; k < 6; ++k) workspace.p[k] = 0.0;
-                }
+                result_accepted[row] = 0; result_correlation[row] = CUDART_INF;
             }
-            __syncthreads();
+            return;
         }
+
+        double correction_local[12] = {};
+        for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
+            const int dx = offsets[i].x, dy = offsets[i].y;
+            const int idx = (cy + dy) * width + cx + dx;
+            if (!roi_mask.contains(i, idx)) continue;
+            const double fn = (reference[idx] - workspace.ref_mean) / workspace.ref_sigma;
+            double raw[6]; raw_jacobian(grad_x[idx], grad_y[idx], dx, dy, raw);
+            for (int k = 0; k < 6; ++k) {
+                correction_local[k] += fn * raw[k];
+                correction_local[k + 6] += raw[k];
+            }
+        }
+        block_accumulate(correction_local, 12, &workspace);
+        if (threadIdx.x < 6) {
+            workspace.correction[threadIdx.x] = workspace.sums[threadIdx.x];
+            workspace.raw_mean[threadIdx.x] = workspace.sums[threadIdx.x + 6] / workspace.support;
+        }
+        __syncthreads();
+
+        double hessian_local[36];
+        for (int k = 0; k < 36; ++k) hessian_local[k] = 0.0;
+        for (int i = threadIdx.x; i < n_pixels; i += blockDim.x) {
+            const int dx = offsets[i].x, dy = offsets[i].y;
+            const int idx = (cy + dy) * width + cx + dx;
+            if (!roi_mask.contains(i, idx)) continue;
+            const double fn = (reference[idx] - workspace.ref_mean) / workspace.ref_sigma;
+            double raw[6], sd[6]; raw_jacobian(grad_x[idx], grad_y[idx], dx, dy, raw);
+            for (int k = 0; k < 6; ++k)
+                sd[k] = (raw[k] - workspace.raw_mean[k] - fn * workspace.correction[k]) / workspace.ref_sigma;
+            for (int a = 0; a < 6; ++a)
+                for (int b = 0; b < 6; ++b)
+                    hessian_local[a * 6 + b] += sd[a] * sd[b];
+        }
+        block_accumulate(hessian_local, 36, &workspace);
+        if (threadIdx.x == 0) {
+            for (int k = 0; k < 36; ++k) workspace.hessian[k] = workspace.sums[k];
+            for (int k = 0; k < 6; ++k) workspace.hessian[k * 6 + k] += 1e-6;
+            workspace.invalid = !invert_6x6(workspace.hessian, workspace.inverse);
+        }
+        __syncthreads();
+        if (workspace.invalid) {
+            if (threadIdx.x == 0) {
+                result_accepted[row] = 0; result_correlation[row] = CUDART_INF;
+            }
+            return;
+        }
+
+        // Keep the propagated/warm parameters as the safety anchor. The former
+        // CuPy path overwrote this after integer rescue, allowing an R-pixel rescue
+        // plus another full IC-GN jump to pass as a small local correction. The
+        // cumulative gate below must measure motion from the estimate supplied by
+        // the wavefront, not from a rescued alias.
+        if (threadIdx.x < 6)
+            workspace.start[threadIdx.x] = initial_parameters[row * 6 + threadIdx.x];
+        __syncthreads();
+
+        if (threadIdx.x < 6) workspace.best[threadIdx.x] = workspace.p[threadIdx.x];
+        if (threadIdx.x == 0) workspace.best_score = CUDART_INF;
+        __syncthreads();
         refine_subset(reference, current_coeff, grad_x, grad_y, roi_mask,
                       intensity_scale, height, width, cx, cy, offsets, n_pixels,
                       max_iter, conv_tol, workspace);
+        const double limit = spacing + 1.0;
+        const bool direct_accepted = workspace.best_score < corr_cutoff &&
+            fabs(workspace.best[0] - workspace.start[0]) < limit &&
+            fabs(workspace.best[1] - workspace.start[1]) < limit;
+        if (!direct_accepted && rescue_radius > 0) {
+            if (threadIdx.x < 6) workspace.p[threadIdx.x] = workspace.start[threadIdx.x];
+            __syncthreads();
+            // Keep the former CuPy rescue scoring semantics: score only the
+            // translational part of the propagated guess with bilinear interpolation
+            // on the raw current image. Search only poor guesses, and reject
+            // off-frame search candidates (the trigger score itself remains mirrored).
+            if (threadIdx.x == 0) {
+                workspace.score = evaluate_translation_bilinear(
+                    reference, current_raw, roi_mask, workspace.support,
+                    height, width, cx, cy, offsets, n_pixels,
+                    workspace.p[0], workspace.p[1], workspace.ref_mean,
+                    workspace.ref_sigma, false);
+            }
+            __syncthreads();
+            if (workspace.score > 0.25) {
+                const int side = 2 * rescue_radius + 1;
+                const int candidates = side * side;
+                double local_best = CUDART_INF;
+                int local_candidate = candidates;
+                for (int candidate = threadIdx.x; candidate < candidates;
+                     candidate += blockDim.x) {
+                    const int du = candidate % side - rescue_radius;
+                    const int dv = candidate / side - rescue_radius;
+                    const double score = evaluate_translation_bilinear(
+                        reference, current_raw, roi_mask, workspace.support,
+                        height, width, cx, cy, offsets, n_pixels,
+                        workspace.p[0] + du, workspace.p[1] + dv,
+                        workspace.ref_mean, workspace.ref_sigma, true);
+                    if (score < local_best ||
+                        (score == local_best && candidate < local_candidate)) {
+                        local_best = score;
+                        local_candidate = candidate;
+                    }
+                }
+                workspace.rescue_scores[threadIdx.x] = local_best;
+                workspace.rescue_candidates[threadIdx.x] = local_candidate;
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    double best_score = workspace.score;
+                    int best_candidate = candidates;
+                    for (int lane = 0; lane < blockDim.x; ++lane) {
+                        const double score = workspace.rescue_scores[lane];
+                        const int candidate = workspace.rescue_candidates[lane];
+                        if (score < best_score ||
+                            (score == best_score && best_candidate < candidates &&
+                             candidate < best_candidate)) {
+                            best_score = score;
+                            best_candidate = candidate;
+                        }
+                    }
+                    if (best_candidate < candidates) {
+                        const int du = best_candidate % side - rescue_radius;
+                        const int dv = best_candidate / side - rescue_radius;
+                        workspace.p[0] += du;
+                        workspace.p[1] += dv;
+                        if (!warm_start && hypot(static_cast<double>(du),
+                                                 static_cast<double>(dv)) > 4.0)
+                            for (int k = 2; k < 6; ++k) workspace.p[k] = 0.0;
+                    }
+                }
+                __syncthreads();
+            }
+            refine_subset(reference, current_coeff, grad_x, grad_y, roi_mask,
+                          intensity_scale, height, width, cx, cy, offsets, n_pixels,
+                          max_iter, conv_tol, workspace);
+        }
+        __syncthreads();
+        if (!destination || !isfinite(workspace.best_score) ||
+            !restrict_support(support_bits, source, destination, width, height,
+                              cx, cy, offsets, n_pixels, workspace.best, false)) break;
+        if (pass == 3) {
+            if (!threadIdx.x) {
+                result_accepted[row] = 0;
+                result_correlation[row] = CUDART_INF;
+            }
+            return;
+        }
+        if (threadIdx.x < 6) workspace.p[threadIdx.x] = workspace.best[threadIdx.x];
+        __syncthreads();
     }
     if (threadIdx.x == 0) {
         const double displacement_limit = spacing + 1.0;
         const bool accepted = isfinite(workspace.best_score) &&
+            (!destination || on_material(destination, width, height, cx, cy, 0, 0, workspace.best)) &&
             workspace.best_score < corr_cutoff &&
             fabs(workspace.best[0] - workspace.start[0]) < displacement_limit &&
             fabs(workspace.best[1] - workspace.start[1]) < displacement_limit;
@@ -801,7 +869,9 @@ __global__ void solve_subsets_block_kernel(
 __global__ void ncc_kernel(
     const double* reference, const double* current, int height, int width,
     int center_x, int center_y, int subset_radius,
-    int base_u, int base_v, int search_radius, double* scores) {
+    int base_u, int base_v, int search_radius, double* scores,
+    const uint8_t* source, const uint8_t* destination, const int2* offsets,
+    int count, int min_pixels) {
     const int side = 2 * search_radius + 1;
     const int candidate = blockIdx.x * blockDim.x + threadIdx.x;
     if (candidate >= side * side) return;
@@ -809,6 +879,30 @@ __global__ void ncc_kernel(
     const int dv = candidate / side - search_radius;
     const int u = base_u + du, v = base_v + dv;
     double mean_f = 0.0, mean_g = 0.0;
+    if (destination) {
+        scores[candidate] = CUDART_INF;
+        const int x = center_x + u, y = center_y + v;
+        if (x < 0 || x >= width || y < 0 || y >= height || !destination[y*width+x]) return;
+        int used = 0;
+        double ff = 0., gg = 0., fg = 0.;
+        for (int i = 0; i < count; ++i) {
+            const int2 d = offsets[i];
+            const int a = (center_y+d.y)*width+center_x+d.x;
+            const int b = (y+d.y)*width+x+d.x;
+            if (!source[a] || x+d.x < 0 || x+d.x >= width ||
+                y+d.y < 0 || y+d.y >= height || !destination[b]) continue;
+            const double f = reference[a], g = current[b];
+            const double df = f-mean_f, dg = g-mean_g;
+            mean_f += df / ++used;
+            mean_g += dg / used;
+            ff += df*(f-mean_f);
+            gg += dg*(g-mean_g);
+            fg += df*(g-mean_g);
+        }
+        if (used >= min_pixels && ff > 0 && gg > 0)
+            scores[candidate] = 2.0*(1.0 - fg/sqrt(ff*gg));
+        return;
+    }
     const int template_side = 2 * subset_radius + 1;
     const int n_pixels = template_side * template_side;
     for (int dy_ref = -subset_radius; dy_ref <= subset_radius; ++dy_ref) {
@@ -866,7 +960,9 @@ bool ncc_guess(Solver* solver, int grid_index, double guess_u, double guess_v,
     ncc_kernel<<<static_cast<int>((count + threads - 1) / threads), threads>>>(
         solver->d_reference, solver->d_current, solver->height, solver->width,
         solver->gx[grid_index], solver->gy[grid_index], solver->radius,
-        base_u, base_v, radius, solver->d_ncc_scores);
+        base_u, base_v, radius, solver->d_ncc_scores,
+        solver->d_roi_mask, solver->d_destination, solver->d_offsets,
+        solver->n_pixels, solver->min_pixels);
     if (!cuda_ok(cudaGetLastError(), "launching native NCC")) return false;
     std::vector<double> scores(count);
     if (!cuda_ok(cudaMemcpy(scores.data(), solver->d_ncc_scores,
@@ -1081,11 +1177,12 @@ bool run_wavefront(Solver* solver, bool warm_start) {
                                 static_cast<size_t>(count) * 6 * sizeof(double),
                                 cudaMemcpyHostToDevice), "uploading active parameters")) return false;
         const int threads = 128;
-        solve_subsets_block_kernel<<<count, threads>>>(
+        solve_subsets_block_kernel<<<count, threads, solver->support_bytes()>>>(
             solver->d_reference, solver->d_current,
             solver->d_current_coeff,
             solver->d_grad_x, solver->d_grad_y,
-            solver->mask_subsets_to_roi ? solver->d_roi_mask : nullptr,
+            (solver->mask_subsets_to_roi || solver->d_destination) ? solver->d_roi_mask : nullptr,
+            solver->d_destination, solver->min_pixels,
             solver->intensity_scale,
             solver->height, solver->width, solver->d_grid_x,
             solver->d_grid_y,
@@ -1201,7 +1298,7 @@ __global__ void plane_fit_kernel(
 
 extern "C" {
 
-const char* strainx_cuda_version(void) { return "2.2.0-native"; }
+const char* strainx_cuda_version(void) { return "2.3.0-native"; }
 uint32_t strainx_cuda_abi_version(void) { return 2; }
 const char* strainx_cuda_last_error(void) { return g_last_error.c_str(); }
 
@@ -1336,6 +1433,29 @@ int strainx_cuda_solver_precompute(strainx_cuda_solver_t handle,
     return 0;
 }
 
+int strainx_cuda_solver_set_masks(strainx_cuda_solver_t handle,
+        const uint8_t* source, const uint8_t* destination, double minimum_support) {
+    auto* solver = static_cast<Solver*>(handle);
+    if (!solver || !solver->initialized || !source || !destination ||
+        !(minimum_support >= 0.2 && minimum_support <= 1.0)) {
+        set_error("Invalid reviewed CUDA masks or support."); return -1;
+    }
+    const size_t bytes = static_cast<size_t>(solver->height) * solver->width;
+    if (!solver->d_destination && !cuda_ok(cudaMalloc(&solver->d_destination, bytes),
+                                          "allocating destination mask")) return -1;
+    if (!cuda_ok(cudaMemcpy(solver->d_roi_mask, source, bytes, cudaMemcpyHostToDevice),
+                 "updating source mask") ||
+        !cuda_ok(cudaMemcpy(solver->d_destination, destination, bytes, cudaMemcpyHostToDevice),
+                 "updating destination mask")) return -1;
+    solver->min_pixels = std::max(6, static_cast<int>(std::ceil(minimum_support * solver->n_pixels)));
+    for (int i = 0; i < solver->total; ++i) {
+        const bool active = source[solver->gy[i]*solver->width + solver->gx[i]];
+        if (!active || !solver->valid[i]) solver->state[i] = 0;
+        solver->valid[i] = active;
+    }
+    return 0;
+}
+
 int strainx_cuda_solver_ncc(
     strainx_cuda_solver_t handle, const double* current_image, int grid_index,
     double guess_u, double guess_v, double* out_u, double* out_v,
@@ -1375,11 +1495,12 @@ int strainx_cuda_solver_icgn(
         !cuda_ok(cudaMemcpy(solver->d_active_parameters, initial_parameters,
                             6 * sizeof(double), cudaMemcpyHostToDevice),
                  "uploading isolated IC-GN parameters")) return -1;
-    solve_subsets_block_kernel<<<1, 128>>>(
+    solve_subsets_block_kernel<<<1, 128, solver->support_bytes()>>>(
         solver->d_reference, solver->d_current,
         solver->d_current_coeff,
         solver->d_grad_x, solver->d_grad_y,
-        solver->mask_subsets_to_roi ? solver->d_roi_mask : nullptr,
+        (solver->mask_subsets_to_roi || solver->d_destination) ? solver->d_roi_mask : nullptr,
+        solver->d_destination, solver->min_pixels,
         solver->intensity_scale,
         solver->height, solver->width, solver->d_grid_x, solver->d_grid_y,
         solver->d_offsets, solver->n_pixels, solver->d_active_indices,

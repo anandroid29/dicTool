@@ -52,6 +52,11 @@ STRAINX_CUDA_API int strainx_cuda_solver_precompute(
     int height,
     int width);
 
+/* Set the two reviewed masks in place. Preserve only still-valid warm seeds. */
+STRAINX_CUDA_API int strainx_cuda_solver_set_masks(
+    strainx_cuda_solver_t solver, const uint8_t* source,
+    const uint8_t* destination, double minimum_support);
+
 /* Run only the integer-pixel square-template ZNCC seed search. */
 STRAINX_CUDA_API int strainx_cuda_solver_ncc(
     strainx_cuda_solver_t solver,

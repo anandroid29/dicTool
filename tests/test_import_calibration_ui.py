@@ -192,6 +192,8 @@ class ImportCalibrationUITests(unittest.TestCase):
             (270, 48))
         wizard.analysis_mode = None
 
+        page._support.setCurrentIndex(page._support.findData(.5))
+        self.assertEqual(analysis.params.minimum_support, .5)
         page._sp_strain.setValue(31)
         page._sp_maxiter.setValue(65)
         page._sp_tol.setValue(0.002)
@@ -219,6 +221,14 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertEqual(page._cb_hole_recovery.currentData(), "off")
         self.assertEqual(page._sp_hole_passes.value(), 9)
         self.assertFalse(page._sp_hole_passes.isEnabled())
+        self.assertEqual(page._support.currentData(), .5)
+        approved = SimpleNamespace(support=.5)
+        analysis.approved_masks = approved
+        analysis.results = [object()]
+        page._support.setCurrentIndex(page._support.findData(1.))
+        self.assertIs(analysis.approved_masks, approved)
+        self.assertEqual(approved.support, 1.)
+        self.assertEqual(analysis.results, [])
         page.close()
 
     def test_strain_window_warning_matches_actual_grid_support(self):
@@ -296,8 +306,7 @@ class ImportCalibrationUITests(unittest.TestCase):
         page = DynamicROIPage(Wizard(analysis))
         self.assertIsInstance(page._options["fill"], QCheckBox)
         self.assertFalse(page._options["fill"].isChecked())
-        self.assertTrue(page._btn_inc.isChecked())
-        self.assertFalse(page._btn_exc.isChecked())
+        self.assertTrue(page._operation.currentText() == "Include")
         self.assertTrue(page._tool_buttons[ROITool.RECTANGLE].isChecked())
 
         self.assertIn("Shortcut: G", page._global_mode_btn.toolTip())
@@ -305,25 +314,18 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertIn("Shortcut: Ctrl+Shift+F",
                       page._clear_future_btn.toolTip())
         page._shortcuts["frame_mode"].activated.emit()
-        self.assertFalse(page._btn_inc.isEnabled())
+        self.assertTrue(page._boundary_bar.isHidden())
         self.assertTrue(page._frame_btn_inc.isEnabled())
         page._frame_tool_buttons[ROITool.CIRCLE].click()
         page._frame_btn_exc.click()
         self.assertEqual(page._canvas._tool, ROITool.CIRCLE)
 
         page._shortcuts["global_mode"].activated.emit()
-        self.assertTrue(page._btn_inc.isEnabled())
         self.assertFalse(page._frame_btn_inc.isEnabled())
-        self.assertTrue(page._btn_inc.isChecked())
+        self.assertTrue(page._operation.currentText() == "Include")
         self.assertTrue(page._tool_buttons[ROITool.RECTANGLE].isChecked())
         self.assertEqual(page._canvas._tool, ROITool.RECTANGLE)
 
-        page._tool_buttons[ROITool.POLYGON].click()
-        page._btn_exc.click()
-        self.assertTrue(page._btn_exc.isChecked())
-        self.assertFalse(page._btn_inc.isChecked())
-        self.assertTrue(page._tool_buttons[ROITool.POLYGON].isChecked())
-        self.assertEqual(page._canvas._tool, ROITool.POLYGON)
         self.assertIn(ROITool.ERASE, page._frame_tool_buttons)
         page.close()
 
@@ -567,28 +569,24 @@ class ImportCalibrationUITests(unittest.TestCase):
         self.assertTrue(np.array_equal(page._preview_roi_mask, preview))
         page.close()
 
-    def test_analysis_first_thumbnail_uses_reference_dynamic_mask(self):
-        preview = np.zeros((8, 9), dtype=bool)
-        preview[2:6, 3:7] = True
-        later_u = np.zeros((8, 9), dtype=float)
-        later_v = np.zeros((8, 9), dtype=float)
-        later_u[4, 4] = np.inf
-        later_valid = np.ones((8, 9), dtype=bool)
-        later_valid[5, 5] = False
+    def test_analysis_thumbnail_uses_displayed_frame_material_even_with_sparse_results(self):
+        static = np.ones((8, 9), dtype=bool)
+        static[0] = False
+        frames = [np.roll(np.eye(8, 9, dtype=bool), i, axis=1) for i in range(3)]
         analysis = SimpleNamespace(
-            results=[None, SimpleNamespace(
-                u=later_u, v=later_v, valid=later_valid)],
-            reference_analysis_mask=lambda: preview.copy())
-
-        class Wizard:
-            def __init__(self, model): self.analysis = model
-
-        page = AnalysisPage(Wizard(analysis))
-        self.assertTrue(np.array_equal(page._thumbnail_source_mask(0), preview))
-        later = page._thumbnail_source_mask(1)
-        self.assertFalse(later[4, 4])
-        self.assertFalse(later[5, 5])
-        self.assertTrue(later[3, 3])
+            roi_mask=static, results=[None, None],
+            params=SimpleNamespace(dynamic_roi="None"), approved_masks=None)
+        page = AnalysisPage(SimpleNamespace(analysis=analysis))
+        for idx in (0, 1):
+            np.testing.assert_array_equal(page._thumbnail_source_mask(idx), static)
+        analysis.params.dynamic_roi = "Layers"
+        analysis.approved_masks = SimpleNamespace(mask=frames.__getitem__)
+        for idx in (0, 1):
+            np.testing.assert_array_equal(page._thumbnail_source_mask(idx), static & frames[idx+1])
+        analysis.approved_masks = None
+        analysis._live_preview_masks = ((2, frames[2]),)
+        self.assertIsNone(page._thumbnail_source_mask(0))
+        np.testing.assert_array_equal(page._thumbnail_source_mask(1), static & frames[2])
         page.close()
 
     def test_analysis_poll_waits_for_thread_stop_before_opening_results(self):

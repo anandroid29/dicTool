@@ -257,10 +257,21 @@ class ParamsPage(QWidget):
             "Smaller = denser result grid, longer analysis time.",
             self._field_spacing, "px"))
 
-        # Dynamic ROI now has its own step, where the threshold and the manual
-        # include/exclude regions can be seen against the reference frame. Keep
-        # a read-only summary here so the setting is still discoverable from the
-        # page where the rest of the analysis is configured.
+        self._support = QComboBox()
+        self._support.setFixedWidth(196)
+        for label, fraction in (("Truncated · 30% minimum", .30),
+                                ("Truncated · 50% minimum", .50),
+                                ("Strict · full subset", 1.)):
+            self._support.addItem(label, fraction)
+        self._support.setCurrentIndex(max(0, self._support.findData(params.minimum_support)))
+        self._support.currentIndexChanged.connect(self._on_param_changed)
+        right_lay.addLayout(_param_row(
+            "Subset support",
+            "Minimum fraction of the original circular subset required for a fit. "
+            "Static ROI uses the same boundary in both frames. Reviewed masks "
+            "use each frame’s material boundary. Strict requires every pixel.",
+            self._support))
+
         self._dyn_btn = QPushButton("Edit…")
         self._dyn_btn.setFixedWidth(_FIELD_W + _UNIT_W)
         self._dyn_btn.setFixedHeight(28)
@@ -494,7 +505,7 @@ class ParamsPage(QWidget):
         foot_lay.addStretch()
 
         # ── GPU Acceleration Toggle ───────────────────────────────────
-        self._gpu_chk = QPushButton("Use native C++/CUDA acceleration")
+        self._gpu_chk = QPushButton("Use CUDA for NCC + IC-GN")
         self._gpu_chk.setCheckable(True)
         self._gpu_chk.toggled.connect(lambda *_: self._update_order_note())
         self._gpu_chk.setFixedHeight(32)
@@ -539,7 +550,11 @@ class ParamsPage(QWidget):
         from .roi_review import Review
         self._on_param_changed()
         a = self._wizard.analysis
-        review = Review(self, a, a.approved_masks, a.strain_start_frame)
+        masks = a.approved_masks
+        if masks is None:
+            from strainx.core.roi_timeline import StaticMasks
+            masks = StaticMasks(a)
+        review = Review(self, a, masks, a.strain_start_frame)
         review.view.setCurrentText("Subset support")
         review.edit.hide()
         review.approve.setText("Close")
@@ -630,14 +645,17 @@ class ParamsPage(QWidget):
         self._cb_hole_recovery.setCurrentIndex(max(0, recovery_index))
         self._cb_hole_recovery.blockSignals(False)
         reviewed = getattr(self._wizard.analysis, "approved_masks", None) is not None
-        self._check_masks.setVisible(reviewed)
-        self._gpu_chk.setEnabled(_HAS_GPU and not reviewed)
-        if reviewed:
-            self._gpu_chk.setChecked(False)
-            self._wizard.use_gpu = False
-            self._gpu_chk.setText("CPU · two-frame subset masking")
-        elif _HAS_GPU:
-            self._gpu_chk.setText("Use native C++/CUDA acceleration")
+        masks = getattr(self._wizard.analysis, "approved_masks", None)
+        self._sync_support(masks.support if reviewed else p.minimum_support)
+        self._check_masks.setVisible(reviewed or p.dynamic_roi in ("None", None))
+        self._check_masks.setEnabled(self._wizard.analysis.roi_mask is not None)
+        self._gpu_chk.setEnabled(_HAS_GPU)
+        if _HAS_GPU:
+            self._gpu_chk.setText("Use CUDA for NCC + IC-GN")
+            self._gpu_chk.setToolTip(
+                "CUDA runs NCC seed search and first-order affine IC-GN. "
+                + ("The strainX 2.3 CUDA solver uses both reviewed masks for boundary fits. Older strainX runtimes use CPU fallback."
+                   if reviewed else "The CPU coordinates the solve and processes results."))
         if self._gpu_chk.isEnabled():
             self._gpu_chk.blockSignals(True)
             self._gpu_chk.setChecked(bool(getattr(
@@ -650,9 +668,18 @@ class ParamsPage(QWidget):
         self._wizard.parametric_precompute_temporal = bool(checked)
         self._on_param_changed()
 
+    def _sync_support(self, support):
+        self._support.blockSignals(True)
+        index = self._support.findData(support)
+        if index < 0 and .2 <= support <= 1:
+            self._support.addItem(f"Saved · {support:.1%} minimum", support)
+            index = self._support.count() - 1
+        self._support.setCurrentIndex(max(0, index))
+        self._support.blockSignals(False)
+
     def _on_param_changed(self) -> None:
         p = self._wizard.analysis.params
-        old = (p.subset_radius, p.subset_spacing, p.strain_window,
+        old = (p.minimum_support, p.mask_subsets_to_roi, p.subset_radius, p.subset_spacing, p.strain_window,
                p.max_iter, p.conv_tol, p.corr_cutoff, p.search_radius,
                int(getattr(p, "shape_order", 1)),
                str(getattr(p, "hole_recovery", "neighbour")),
@@ -685,7 +712,12 @@ class ParamsPage(QWidget):
             self._cb_hole_recovery.currentData() or "off")
         p.hole_recovery_passes = self._sp_hole_passes.value()
         self._sp_hole_passes.setEnabled(p.hole_recovery != "off")
-        new = (p.subset_radius, p.subset_spacing, p.strain_window,
+        p.minimum_support = float(self._support.currentData())
+        p.mask_subsets_to_roi = True
+        masks = getattr(self._wizard.analysis, "approved_masks", None)
+        if masks is not None:
+            masks.support = p.minimum_support
+        new = (p.minimum_support, p.mask_subsets_to_roi, p.subset_radius, p.subset_spacing, p.strain_window,
                p.max_iter, p.conv_tol, p.corr_cutoff, p.search_radius,
                p.shape_order, p.hole_recovery, p.hole_recovery_passes)
         if old != new:
@@ -697,7 +729,7 @@ class ParamsPage(QWidget):
 
         method = getattr(p, "dynamic_roi", "None")
         if method in ("None", None):
-            self._dyn_lbl.setText("Off. Every pixel of the ROI is analysed in every frame.")
+            self._dyn_lbl.setText("Off. The static ROI applies to every frame.")
         else:
             a = self._wizard.analysis
             count = sum(layer["enabled"] for layer in getattr(a, "fixed_layers", []))
@@ -897,7 +929,9 @@ class ParamsPage(QWidget):
         from PyQt6.QtWidgets import QMessageBox
 
         # 1. Reset core settings and overwrite JSON
-        self._wizard.analysis.params = DICParams()
+        self._wizard.analysis.params = DICParams(dynamic_roi=self._wizard.analysis.params.dynamic_roi)
+        self._sync_support(self._wizard.analysis.params.minimum_support)
+        self._wizard.analysis.results.clear()
         self._wizard.analysis.save_settings()
         p = self._wizard.analysis.params
         if getattr(self._wizard, "analysis_mode", None) == "parametric":
@@ -982,6 +1016,8 @@ class ParamsPage(QWidget):
                 "second-order CPU solver.")
             return
 
+        if self._gpu_chk.isEnabled():
+            self._wizard.analysis.prefer_gpu = self._wizard.use_gpu
         self._wizard.analysis.save_settings()
         if getattr(self._wizard, "analysis_mode", None) == "parametric":
             from pathlib import Path

@@ -273,6 +273,7 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
             "rescue_radius": int(p.rescue_radius),
             "shape_order": int(p.shape_order),
             "mask_subsets_to_roi": bool(p.mask_subsets_to_roi),
+            "minimum_support": float(p.minimum_support),
             "hole_recovery": str(getattr(p, "hole_recovery", "neighbour")),
             "hole_recovery_passes": int(getattr(
                 p, "hole_recovery_passes", 3)),

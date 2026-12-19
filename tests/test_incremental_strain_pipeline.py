@@ -123,6 +123,31 @@ class StrainPathTrackerTests(unittest.TestCase):
         self.assertEqual(np.count_nonzero(np.isfinite(out)), 1)
         self.assertEqual(float(out[self.radius, self.radius]), 0.0)
 
+    def test_overlay_interpolates_values_at_exact_grid_coordinates(self):
+        from strainx.core.compact_field import CompactField
+        from strainx.ui.render import get_cmap, OVER_RANGE_RGB
+        for step in (3, 8):
+            field = np.full((32, 36), np.nan, dtype=np.float32)
+            field[2:2+2*step+1:step, 5:5+2*step+1:step] = [
+                [-1, 0, 1], [0, 1, 2], [1, 2, 3]]
+            for source in (field, CompactField.from_dense(field)):
+                rgba = field_to_rgba(source, 0, 2, "viridis", spacing=step,
+                                     mark_out_of_range=True)
+                # An affine field must retain a straight diagonal contour even
+                # where one of the surrounding measurements exceeds the scale.
+                line = np.arange(2 * step + 1)
+                expected = get_cmap("viridis", 256)(.5, bytes=True)[:3]
+                np.testing.assert_allclose(
+                    rgba[2 + line, 5 + 2*step - line, :3],
+                    np.tile(expected, (len(line), 1)), atol=1)
+                np.testing.assert_array_equal(
+                    rgba[2 + 2*step, 5 + 2*step, :3], OVER_RANGE_RGB)
+                self.assertEqual(rgba[1, 5, 3], 0)
+            field[2+step, 5+step] = np.nan
+            for source in (field, CompactField.from_dense(field)):
+                rgba = field_to_rgba(source, 0, 2, "viridis", spacing=step)
+                self.assertEqual(rgba[2+step, 5+step, 3], 0)
+
     def test_rendering_masks_nonfinite_and_outside_roi_before_interpolation(self):
         arr = np.array([[0.0, np.nan, 10.0],
                         [0.0, np.inf, 10.0],

@@ -235,7 +235,7 @@ def main() -> None:
         "dynamic_roi_reset_zoom_visible":
             dynamic_page._reset_view_btn.isVisible(),
         "dynamic_roi_defaults_include_rect": (
-            dynamic_page._btn_inc.isChecked()
+            dynamic_page._operation.currentText() == "Include"
             and dynamic_page._tool_buttons[ROITool.RECTANGLE].isChecked()),
         "fill_holes_is_checkbox": isinstance(dynamic_page._fill_chk, QCheckBox),
         "exported_mosaic": str(exported),

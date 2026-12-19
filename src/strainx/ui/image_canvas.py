@@ -16,7 +16,7 @@ from enum import Enum, auto
 from typing import Optional, List, Tuple
 
 import numpy as np
-from PyQt6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, pyqtSignal
 from PyQt6.QtGui import (
     QPainter, QPen, QBrush, QColor, QPixmap,
     QPolygonF, QPainterPath, QImage, QTransform, QFont,
@@ -225,6 +225,7 @@ class ImageCanvas(QWidget):
     marker_selected  = pyqtSignal(int)      # index, or -1
     marker_requested = pyqtSignal(float, float)  # raw click, page maps to reference
     undo_availability_changed = pyqtSignal(bool)  # whether undo has anything left
+    brush_resized = pyqtSignal(int)         # brush/eraser radius in screen pixels
 
     _ROI_FILL_COLOR   = QColor(47, 129, 247,  55)
     _ROI_BORDER_COLOR = QColor(47, 129, 247, 200)
@@ -247,6 +248,7 @@ class ImageCanvas(QWidget):
 
         self._roi_mask: Optional[np.ndarray] = None
         self._roi_px: Optional[QPixmap] = None
+        self._outline_path = None
         self._roi_fill_color = QColor(self._ROI_FILL_COLOR)
         self._roi_border_color = QColor(self._ROI_BORDER_COLOR)
         # Optional blue underlay and hard drawing constraint. The ROI page uses
@@ -318,29 +320,11 @@ class ImageCanvas(QWidget):
         self._rect_edit: Optional[_RectEdit] = None
         self._component = None
 
-        # Use fast pixmap scaling during continuous pointer interaction, then
-        # restore smooth rendering once the pointer settles. Scaling a large
-        # scientific frame smoothly for every mouse event is needlessly slow.
-        self._fast_paint = False
-        self._smooth_paint_timer = QTimer(self)
-        self._smooth_paint_timer.setSingleShot(True)
-        self._smooth_paint_timer.setInterval(90)
-        self._smooth_paint_timer.timeout.connect(self._restore_smooth_paint)
-
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     # ─────────────────────────────────────────────────────────────────────
     # Safely Handled Pixmap Generation
     # ─────────────────────────────────────────────────────────────────────
-
-    def _begin_fast_paint(self) -> None:
-        self._fast_paint = True
-        self._smooth_paint_timer.start()
-
-    def _restore_smooth_paint(self) -> None:
-        if self._fast_paint:
-            self._fast_paint = False
-            self.update()
 
     def set_image(self, arr: np.ndarray, keep_view: bool = False,
                   display_scale: float = 1.0) -> None:
@@ -361,8 +345,7 @@ class ImageCanvas(QWidget):
             self.set_context_mask(None)
             self.set_draw_constraint(None)
             self._fit_to_window()
-
-        self._rebuild_roi_pixmap()
+            self._rebuild_roi_pixmap()
 
         self.update()
 
@@ -397,7 +380,7 @@ class ImageCanvas(QWidget):
     def _rebuild_roi_pixmap(self) -> None:
         if (self._image_arr is None or
                 (self._roi_mask is None and self._context_mask is None)):
-            self._roi_px = None
+            self._roi_px = self._outline_path = None
             return
 
         H, W = self._image_arr.shape
@@ -417,6 +400,20 @@ class ImageCanvas(QWidget):
             indices[_mask_border(self._roi_mask)] = 4
 
         self._roi_px = _indexed_pixmap(indices, colors)
+        self._outline_path = None
+        if not self._clip_drawing and self._roi_mask is not None:
+            # A one-image-pixel border can vanish entirely at fit-to-window zoom.
+            import cv2
+            contours, _ = cv2.findContours(self._roi_mask.astype(np.uint8),
+                                           cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            path = QPainterPath()
+            for contour in contours:
+                x, y = contour[0, 0]
+                path.moveTo(float(x) + .5, float(y) + .5)
+                for x, y in contour[1:, 0]:
+                    path.lineTo(float(x) + .5, float(y) + .5)
+                path.closeSubpath()
+            self._outline_path = path
 
     def clear_result_overlay(self) -> None:
         self._result_px = None
@@ -444,7 +441,7 @@ class ImageCanvas(QWidget):
         self._image_arr = None
         self._image_px = None
         self._result_px = None
-        self._roi_px = None
+        self._roi_px = self._outline_path = None
         self._roi_mask = None
         self._context_mask = None
         self._constraint_mask = None
@@ -705,6 +702,11 @@ class ImageCanvas(QWidget):
 
         if event.button() == Qt.MouseButton.LeftButton:
             img_pt = self._widget_to_image(pos)
+            if img_pt is None and self._tool == ROITool.POLYGON and self._image_arr is not None:
+                # A shape that runs off the picture ends at its edge.
+                height, width = self._image_arr.shape
+                img_pt = QPointF(min(max((wx - self._pan_x) / self._zoom, 0.0), width - 1.0),
+                                 min(max((wy - self._pan_y) / self._zoom, 0.0), height - 1.0))
             if img_pt is None: return
 
             if self._tool == ROITool.NONE:
@@ -747,12 +749,6 @@ class ImageCanvas(QWidget):
                 self._commit_polyline()
 
     def mouseMoveEvent(self, event) -> None:
-        # Nearest-neighbour scaling is useful while actively dragging a large
-        # image, but applying it to ordinary hover motion makes the canvas blur
-        # and then sharpen again after every pointer event.  Keep hover previews
-        # and zooming smooth; use the fast path only during a button drag.
-        if event.buttons() != Qt.MouseButton.NoButton:
-            self._begin_fast_paint()
         if (self._marker_mode and self._marker_drag and 0 <= self._marker_sel < len(self._markers)):
             ip = self._widget_to_image(event.position())
             if ip is not None and self._image_arr is not None:
@@ -896,9 +892,9 @@ class ImageCanvas(QWidget):
             elif self._tool == ROITool.POLYGON and len(self._poly_pts) >= 3: self._commit_polygon()
             elif self._tool == ROITool.POLYLINE and len(self._poly_pts) >= 2: self._commit_polyline()
         elif key == Qt.Key.Key_BracketLeft:
-            self._erase_radius = max(4, self._erase_radius - 4); self.update()
+            self.set_brush_radius(self._erase_radius - 4)
         elif key == Qt.Key.Key_BracketRight:
-            self._erase_radius = min(200, self._erase_radius + 4); self.update()
+            self.set_brush_radius(self._erase_radius + 4)
 
     # ─────────────────────────────────────────────────────────────────────
     # Painting
@@ -907,8 +903,7 @@ class ImageCanvas(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(
-            QPainter.RenderHint.SmoothPixmapTransform, not self._fast_paint)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.fillRect(self.rect(), QColor("#1a1c1e"))
 
         if self._image_px is None:
@@ -924,7 +919,10 @@ class ImageCanvas(QWidget):
             painter.save()
             painter.setClipRegion(self._drawing_clip)
         # The context mask is already composited into _roi_px.
-        if self._roi_px is not None: painter.drawPixmap(0, 0, self._roi_px)
+        if self._roi_px is not None:
+            painter.drawPixmap(0, 0, self._roi_px)
+            if self._outline_path is not None and self._zoom < 2:
+                painter.strokePath(self._outline_path, QPen(self._roi_border_color, 2 / self._zoom))
         self._paint_roi_preview(painter)
         if self._clip_drawing and self._drawing_clip is not None:
             painter.restore()
@@ -1336,6 +1334,11 @@ class ImageCanvas(QWidget):
         self.update()
         if commit:
             self.roi_changed.emit(self._roi_mask.copy())
+
+    def set_brush_radius(self, radius: int) -> None:
+        self._erase_radius = min(200, max(2, int(radius)))
+        self.brush_resized.emit(self._erase_radius)
+        self.update()
 
     def _erase_image_radius(self) -> float:
         """Return the fixed screen-space eraser radius in image pixels."""

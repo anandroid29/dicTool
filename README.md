@@ -34,6 +34,7 @@ Hence, it is recommended to use temporal convergence checks when interpreting th
 
 - Import a video / Import an ordered image folder / Reopen a previous analysis session (HDF5).
 - load a ROI (region of Interest) mask, or Draw ROI using onscreen tools, followed by dynamic (frame wise) - Contrast based Filtering/Edge Detection or Hybrid ROI masking.
+- Separate chip and workpiece from air and tool by painting a few strokes on one frame.
 - ICGN reliability mode, if successful correlation is priority.
 - Optional mode where second order terms considered in elasticity equations, for high strains.
 - Unit calibration for distance and time.
@@ -93,16 +94,17 @@ ignored root-level directory `build/native_cuda/`, never under `src/strainx`.
 Typical outputs are:
 
 ```text
-build/native_cuda/bin/Release/strainx_cuda.dll   Windows Release build
+build/native_cuda/bin/Release/strainx_cuda_23.dll Windows Release build
 build/native_cuda/bin/libstrainx_cuda.so         Linux single-config build
 ```
 
 Use `python scripts/build_cuda.py --clean` to remove only that native build tree
-before rebuilding. After a successful build, restart strainX. It should auto detect the
-.dll or .so, select **Use native C++/CUDA acceleration** on the Parameters page. 
+before rebuilding. Restart strainX after rebuilding and select
+**Use CUDA for NCC + IC-GN** on the Parameters page.
 
-Native CUDA owns NCC seeding, affine IC-GN, wave propagation in IC-GN,
-temporal warm starts, recovery, and the plane= fit calculation. Very small floating-point differences are normal and may exist, but large amount of differences in numerical values should not exist.
+Native CUDA runs NCC seeding, affine IC-GN, wave propagation, temporal warm
+starts, recovery and plane fitting. Warm starts and interpolation differences
+can affect which fits converge, especially near material boundaries.
 The GPU backend currently supports only first order affine shape functions only;
 use CPU mode for second-order DIC.
 
@@ -152,6 +154,18 @@ static ROI. These may still be valid destinations for moving subsets. The static
 source centres and source pixels. Select a row in **Layers** to see its controls.
 Higher rows win where masks overlap.
 
+**Separating chip, air and tool.** Click **Paint material** and brush a few
+strokes on one frame: **Material** on the chip and the workpiece, **Air** on the
+background, **Tool** on the tool. The mask updates after each stroke and applies to
+every frame. Keep strokes inside their class. A stroke that cuts across a chip
+edge widens the mask. Add **Air** strokes close to the chip for a tighter outline.
+Scrub through the sequence and add a stroke wherever the mask is wrong. Strokes
+from all frames are combined. Larger strokes count for more, and a dot that contradicts
+a large stroke on the same-looking surface is ignored. **Draw tool shape** outlines a stationary tool once
+and excludes it on every frame. Black stabilisation borders are rejected
+automatically, and outlines snap to the nearest image edge. Use `1`, `2` and `3`
+to switch class and `[` and `]` to resize the brush.
+
 1. **Combined** starts with every pixel in the static ROI selected. This base
    stays hidden and read-only. No dynamic mask is created until you choose
    **+ Mask** or **Remove area**. Yellow search outlines remain visible over blue.
@@ -173,13 +187,15 @@ Higher rows win where masks overlap.
    Intensity uses percentages of the image range. Motion thresholds absolute
    brightness change between adjacent frames. For GrabCut, draw around the
    subject with some background outside and adjust the inset for the internal
-   foreground seed. Enable **Use shape keys** in **Mask options** to save a shape key, then move the
-   shape on another frame to add a key. Review the sequence to see optical
-   flow tracking and temporal threshold stabilization. These require CPU review.
+   foreground seed. Shape keys and motion tracking are hidden for new masks.
+   Existing projects retain their saved keys and tracking settings.
 3. **Frame … only** corrects the displayed frame. Open **More frame options**
    for inheritance controls.
-4. **Sequence settings** contains tracking, frame interpolation and subset support
-   options. Review interpolated shapes carefully near splits and merges.
+4. **Sequence settings** controls frame interpolation and review mode.
+   Review interpolated shapes carefully near splits and merges.
+5. In **Parameters**, choose **Subset support** below grid spacing. This applies
+   to static and reviewed ROIs. Changing support preserves approved masks and
+   clears results calculated with the old threshold.
 
 Older sessions open with their enabled full-image detector converted to an
 editable **Imported mask** below existing drawings. Approved masks remain
@@ -191,8 +207,7 @@ current visit. Drag the timeline and release to load the new frame.
 - **Independent masks** applies the detector to each image. Leave temporal
   hysteresis off for frame-independent decisions. Texture normalization and Otsu
   use the zero-strain image.
-- **Smart** uses optical flow to move search areas between frames. New shape
-  keys reset tracking. Neither review mode needs displacement results.
+- **Saved tracking** appears for previously approved optical-flow sequences.
 - **Mask options** controls the closing radius, minimum area and hole filling
   for the selected mask.
 - Click the area graph or jump to empty frames and area jumps above eight
@@ -202,16 +217,18 @@ current visit. Drag the timeline and release to load the new frame.
 
 Approval freezes the masks in a temporary bit-packed file and includes them in
 exported HDF5 sessions. Changing a mask setting or edit requires another review.
-The CPU solver clips the nominal circular subset to the static and source material
-masks. It checks warped pixels against the destination mask, rebuilding the fit
-when pixels drop out. The selectable minimum is 30%, 50% or full coverage.
+The CPU and strainX 2.3 CUDA solvers clip circular subsets to the static ROI
+and source material. Both check warped pixels against the destination mask
+and rebuild the fit when pixels drop out. Choose 30%, 50% or full coverage.
 These are support criteria, not uncertainty bounds. Gradients and interpolation
 use nearest-material extension outside the masks. Failed measurements stay invalid.
 The support previews cannot predict final displacement or convergence.
 
-**Live centre checks** filters displaced centres during analysis and allows native CUDA. Reviewed
-sequences and their parameter sweeps currently require CPU correlation. With
-Dynamic ROI off the original static subset masking rules apply.
+Reviewed first-order CUDA analysis reuses GPU buffers and prior affine fits
+at eligible centres across consecutive pairs. Older native libraries use CPU
+fallback for boundary fits. Second-order correlation runs on CPU.
+**Live centre checks** filters displaced centres during analysis and allows
+native CUDA. With Dynamic ROI off, the same static ROI constrains both frames.
 
 To evaluate against manually labelled material, run
 `python scripts/benchmark_roi_masks.py session.h5 labels`. Use full-size binary

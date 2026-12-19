@@ -100,6 +100,9 @@ def load_source(path: Path, max_frames: int | None = None):
     if missing:
         raise FileNotFoundError(f"Missing {len(missing)} source frame(s): {missing[0]}")
     roi_hash = _sha256(roi)
+    if masks is None and attrs.get("mask_subsets_to_roi", True):
+        support = float(attrs.get("minimum_support", .30))
+        roi_hash = hashlib.sha256(f"{roi_hash}:static:{support}".encode()).hexdigest()
     if masks is not None:
         masks.areas = masks.areas[:len(deformed)+1]
         attrs["approved_masks"] = masks
@@ -146,7 +149,7 @@ def make_analysis(reference_path: str, reference: np.ndarray,
     for name, cast in (
         ("max_iter", int), ("conv_tol", float), ("corr_cutoff", float),
         ("search_radius", int), ("rescue_radius", int), ("shape_order", int),
-        ("mask_subsets_to_roi", bool), ("hole_recovery", str),
+        ("mask_subsets_to_roi", bool), ("minimum_support", float), ("hole_recovery", str),
         ("hole_recovery_passes", int),
     ):
         if name in attrs:
@@ -388,7 +391,7 @@ def main(*, cpu_only: bool = False) -> int:
         parser = argparse.ArgumentParser()
         parser.error("Temporal spans cannot exceed the source frame count.")
 
-    if cpu_only or "approved_masks" in attrs:
+    if cpu_only or int(attrs.get("shape_order", 1)) != 1:
         backend = "cpu"
     elif args.backend == "auto":
         from strainx.core.cuda_native import native_cuda_available

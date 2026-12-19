@@ -20,6 +20,25 @@ def scene():
     return image, source, destination, p
 
 
+@pytest.mark.parametrize("gpu", [False, True])
+def test_static_roi_support_at_corner_edge_and_interior(gpu):
+    if gpu:
+        from strainx.core.cuda_native import native_cuda_available
+        if not native_cuda_available():
+            pytest.skip("CUDA unavailable")
+    image, roi, _, params = scene()
+    roi[44:] = False
+    coverage, _ = subset_scores(image, roi, params.subset_radius)
+    assert .3 < coverage[42, 42] < .5 < coverage[27, 42] < 1
+    for threshold in (.3, .5, 1.):
+        params.minimum_support = threshold
+        result = run_rg_dic(image, image, roi, params, use_cuda=gpu)
+        assert result.analyzed[27, 27]
+        assert bool(result.analyzed[27, 42]) == (threshold <= .5)
+        assert bool(result.analyzed[42, 42]) == (threshold == .3)
+        assert not result.analyzed[coverage < threshold - 1e-6].any()
+
+
 def test_boundary_and_background_invariance():
     image, src, dst, params = scene()
     def solve(bg, support=.30):
@@ -67,8 +86,19 @@ def test_review_round_trip(tmp_path, monkeypatch):
     assert "accepted" in review.legend.text()
     review.close()
     a.approved_masks = masks
-    a.run(use_gpu=True, postprocess=False)
-    assert a.last_backend == "cpu"
+    from strainx import CPU_ONLY
+    from strainx.core.cuda_native import native_cuda_available
+    gpu = not CPU_ONLY and native_cuda_available()
+    a.run(use_gpu=gpu, postprocess=False)
+    if gpu:
+        from strainx.core.cuda_native import NativeCudaSolver
+        native = NativeCudaSolver(params)
+        try:
+            assert a.last_backend == ("gpu" if native.supports_reviewed_masks else "hybrid")
+        finally:
+            native.close()
+    else:
+        assert a.last_backend == "cpu"
     assert np.asarray(a.results[0].valid).any()
     file = str(tmp_path / "result.h5")
     a.export_hdf5(file)
@@ -128,7 +158,7 @@ def test_editor_approval_and_undo(tmp_path, monkeypatch):
         masks = MaskTimeline.load(handle, a.roi_mask)
         np.testing.assert_equal(masks.mask(0), src)
     page.on_enter()
-    page._clear_channel()
+    page._remove_layer()
     assert a.approved_masks is None
     page.close()
 
@@ -168,8 +198,11 @@ def test_fixed_layers_priority_persistence_and_refresh(tmp_path, monkeypatch):
     page._whole()
     monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("Tool", True))
     page._add_layer()
-    page._set_channel("exclude")
+    page._canvas.set_roi_mask(src)
     page._on_canvas_roi(src)
+    page._done_btn.click()
+    page._operation.setCurrentText("Exclude")
+    page._refresh()
     assert not a.reference_analysis_mask()[src].any()
     from PyQt6.QtCore import Qt
     page._stack.item(1).setCheckState(Qt.CheckState.Unchecked)
@@ -267,6 +300,7 @@ def test_edit_reselected_mask_with_mouse(tmp_path, monkeypatch):
     canvas.fit_image()
     page._stack.setCurrentRow(1)
     assert page._channel == "exclude"
+    page._edit_boundary_btn.click()
     assert canvas._tool == ROITool.EDIT_MASK
 
     def point(x, y):
@@ -322,7 +356,10 @@ def test_independent_layer_properties_and_review(tmp_path, monkeypatch):
     page._method.setCurrentText("Intensity")
     page._level.setValue(20)
     assert page._operation.currentText() == "Intersect"
+    page._done_btn.click()
     page._duplicate()
+    assert page._view.currentText() == "This mask"
+    page._view.setCurrentIndex(0)
     page._level.setValue(60)
     page._operation.setCurrentText("Exclude")
     page._refresh()
@@ -460,6 +497,9 @@ def test_full_roi_and_selected_exclusion(monkeypatch, tmp_path):
     from unittest.mock import patch
     with patch("PyQt6.QtWidgets.QInputDialog.getText", return_value=("Dynamic mask 1", True)):
         page._add_layer()
+    assert page._view.currentText() == "This mask"
+    assert not (page._decision_overlay == 2).any()
+    page._view.setCurrentIndex(0)
     np.testing.assert_equal(page._decision_overlay == 2, static)
     np.testing.assert_equal(page._decision_overlay == 1, ~static)
     from PyQt6.QtCore import QPoint
@@ -478,7 +518,7 @@ def test_full_roi_and_selected_exclusion(monkeypatch, tmp_path):
     np.testing.assert_equal(page._decision_overlay == 1, ~static)
     np.testing.assert_equal(page._decision_overlay == 3, expected)
     assert not (page._decision_overlay == 4).any()
-    page._clear_all()
+    page._remove_layer()
     np.testing.assert_equal(a.roi_mask, expected)
     page.on_leave()
     page.close()
@@ -507,14 +547,33 @@ def test_mask_options_and_drawing_button_widths(tmp_path, monkeypatch):
             app.processEvents()
             for button in buttons.values():
                 assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()) + 8
+        top = page._reset_view_btn.parentWidget()
+        assert top.isAncestorOf(page._done_btn)
+        assert all(top.isAncestorOf(b) for b in page._tool_buttons.values())
+        assert not page._operation.isVisible()
+        page._shortcuts["exclude"].activated.emit()
+        assert page._operation.currentText() == "Include"
+        assert not page._properties.isVisible()
+        page._done_btn.click()
+        assert not page._properties.isVisible()
+        page._full_roi_btn.click()
+        assert not page._properties.isVisible()
+        assert page._done_btn.isVisible()
+        page._done_btn.click()
+        assert page._properties.isVisible()
+        assert page._operation.isVisible()
+        assert not page._done_btn.isVisible()
         assert page._mask_options.isHidden()
         page._method.setCurrentText("Colour")
         page._mask_options.click()
         assert page._mask_extra.isVisible()
         assert page._key_btn.isHidden()
+        assert page._use_keys.isHidden()
+        assert page._clear_key_btn.isHidden()
+        assert page._options["track"].isHidden()
+        assert page._tracking.findData("Smart") == -1
+        # Hidden controls still preserve existing keyed masks.
         page._use_keys.click()
-        assert not page._key_btn.isEnabled()
-        page._whole()
         assert page._key_btn.isEnabled()
         assert not page._clear_key_btn.isEnabled()
         page._key_btn.click()
@@ -552,12 +611,15 @@ def test_exclusion_only_static_base_round_trip(tmp_path, monkeypatch):
     from unittest.mock import patch
     with patch("PyQt6.QtWidgets.QInputDialog.getText", return_value=("Dynamic mask 1", True)):
         page._add_layer()
-    page._set_channel("exclude")
     cut = np.zeros_like(static)
     cut[30:40, :] = True
     page._canvas.set_roi_mask(cut)
     page._on_canvas_roi(cut)
+    page._done_btn.click()
+    page._shortcuts["exclude"].activated.emit()
+    page._refresh()
     expected = static & ~cut
+    page._view.setCurrentIndex(0)
     np.testing.assert_equal(page._decision_overlay == 2, expected)
     np.testing.assert_equal(page._decision_overlay == 3, static & cut)
     page._view.setCurrentIndex(1)
@@ -611,3 +673,106 @@ def test_empty_stack_add_remove_undo_and_outline(tmp_path, monkeypatch):
     page._start_cut()
     assert [layer["name"] for layer in a.fixed_layers] == ["Manual cuts"]
     page.close()
+
+
+def test_reviewed_cuda_interiors_and_truncated_boundaries(monkeypatch):
+    from strainx.core.cuda_native import native_cuda_available
+    from strainx.core import rg_dic
+    if not native_cuda_available():
+        pytest.skip("Native CUDA unavailable")
+    image, src, dst, params = scene()
+    from strainx.core.cuda_native import NativeCudaSolver
+    native = NativeCudaSolver(params)
+    try:
+        if not native.supports_reviewed_masks:
+            pytest.skip("Rebuild native CUDA to test two-frame masking")
+    finally:
+        native.close()
+
+    def forbid_fallback(*args, **kwargs):
+        pytest.fail("Reviewed native solve unexpectedly used CPU boundary fitting")
+    monkeypatch.setattr(rg_dic, "_cuda_interior", forbid_fallback)
+    monkeypatch.setattr(rg_dic, "_run_domain", forbid_fallback)
+    def solve(background, support=.3):
+        return run_rg_dic(np.where(src, image, background),
+                          np.where(dst, np.roll(image, 1, axis=1), 1-background),
+                          src, params, destination_mask=dst, minimum_support=support,
+                          use_cuda=True)
+    a, b = solve(0), solve(1)
+    assert a.analyzed[:, 42].any()
+    np.testing.assert_equal(a.analyzed, b.analyzed)
+    np.testing.assert_allclose(a.u, b.u, rtol=0, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(a.u[a.analyzed], 1., atol=.05)
+    strict = solve(0, 1.)
+    assert strict.analyzed.any() and not strict.analyzed[:, 42].any()
+
+
+def test_separable_gradient_matches_mirrored_quintic():
+    from strainx.core.bspline import BSplineInterpolator, image_gradient
+    image = np.random.default_rng(18).random((65, 72))
+    y, x = np.indices(image.shape, dtype=float)
+    expected = BSplineInterpolator(image).gradient(x, y)
+    np.testing.assert_allclose(image_gradient(image), expected, atol=2e-9)
+
+
+def test_reviewed_no_recovery_only_sends_boundary_to_cpu(monkeypatch):
+    from strainx.core import cuda_native
+    from strainx.core.rg_dic import _build_grid, _cuda_interior
+    image, source, _, params = scene()
+    params.hole_recovery = "off"
+    gx, gy = _build_grid(source, params.subset_radius, params.subset_spacing)
+
+    class Unresolved:
+        def __init__(self, params):
+            self.gx_flat, self.gy_flat = gx, gy
+            self.valid_mask = np.ones_like(gx, bool)
+
+        def precompute_reference(self, ref, mask):
+            pass
+
+        def solve_frame(self, *args, **kwargs):
+            return tuple(np.full(image.shape, np.nan) for _ in range(7))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cuda_native, "NativeCudaSolver", Unresolved)
+    target = source.copy()
+    target[32, 22] = False
+    result, pending = _cuda_interior(image, image, source, target, params, gx, gy,
+                                      None, (0, 0), None)
+    assert not result.analyzed.any()
+    assert pending[gx == 42].all()
+    assert pending[(gx == 22) & (gy == 32)].item()
+    assert not pending[(gx == 22) & (gy == 57)].item()
+
+def test_canvas_keeps_raw_pixels_and_draws_yellow_above_decisions():
+    from PyQt6.QtGui import QColor
+    from PyQt6.QtWidgets import QApplication
+    from strainx.ui.image_canvas import ImageCanvas
+
+    app = QApplication.instance() or QApplication([])
+    canvas = ImageCanvas()
+    canvas.resize(400, 300)
+    canvas.show()
+    app.processEvents()
+    pixels = np.indices((80, 100))[1] % 2
+    canvas.set_image(pixels)
+    canvas._zoom = 4.
+    canvas._pan_x = canvas._pan_y = 0.
+    image = canvas.grab().toImage()
+    assert [image.pixelColor(x, 30).red() for x in range(8)] == [0]*4 + [255]*4
+
+    drawing = np.zeros_like(pixels, bool)
+    drawing[20:60, 10:90] = True
+    yellow = QColor("#fdd874")
+    canvas.set_roi_colors(QColor("transparent"), yellow, clip=False)
+    canvas.set_roi_mask(drawing)
+    palette = [QColor("blue"), QColor("green"), QColor("red")]
+    canvas.set_result_overlay_indexed(np.indices(pixels.shape)[1] // 34, palette)
+    for zoom in (.5, 4.):
+        canvas._zoom = zoom
+        image = canvas.grab().toImage()
+        for column in (20, 50, 80):
+            assert image.pixelColor(int(column * zoom), int(20 * zoom)) == yellow
+    canvas.close()

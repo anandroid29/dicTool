@@ -431,6 +431,8 @@ class DICAnalysis:
         from .roi_timeline import MaskTimeline, read_layers
         self.fixed_layers = read_layers(f)
         self.approved_masks = MaskTimeline.load(f, self._roi_mask)
+        self.params.minimum_support = (self.approved_masks.support if self.approved_masks is not None
+                                       else float(f.attrs.get("minimum_support", .30)))
         self._strain_origin_mask = read_mask("strain_origin_mask")
         self.dynamic_include_mask = read_mask("dynamic_include_mask")
         self.dynamic_exclude_mask = read_mask("dynamic_exclude_mask")
@@ -696,26 +698,26 @@ class DICAnalysis:
 
         from strainx import CPU_ONLY
 
+        self._live_preview_masks = ()
         timeline = self.approved_masks
         if timeline is not None:
             if len(timeline.areas) != 1 + len(self.def_paths):
                 raise ValueError("Sequence changed. Review Dynamic ROI again.")
-            if use_gpu and progress_cb:
-                progress_cb(0, "Using CPU for two-frame subset masking.")
-            use_gpu = False
-        if use_gpu and not CPU_ONLY:
+        use_gpu = use_gpu and not CPU_ONLY
+        if use_gpu:
             from .cuda_native import native_cuda_available, native_cuda_diagnostic
             if not native_cuda_available():
                 raise RuntimeError(
                     "GPU acceleration requested but the native CUDA backend "
                     f"is unavailable: {native_cuda_diagnostic()}")
+        if use_gpu and timeline is None and not self.params.mask_subsets_to_roi:
             self.last_backend = "gpu"
             self._run_gpu(
                 progress_cb, seed_xy, postprocess=postprocess,
                 result_cb=result_cb, retain_results=retain_results)
             return
 
-        self.last_backend = "cpu"
+        self.last_backend = "hybrid" if use_gpu else "cpu"
         self._cancel[0] = False
         self._release_loaded_hdf5()
         self.results.clear()
@@ -738,56 +740,69 @@ class DICAnalysis:
             if dyn_roi is not None and dyn_roi.temporal:
                 dyn_roi.mask(0, ref)
 
-        for i, def_path in enumerate(self.def_paths):
-            if self._cancel[0]:
-                break
+        sequence = None
+        if use_gpu:
+            from .rg_dic import ReviewedCudaSequence
+            sequence = ReviewedCudaSequence(self.params)
+            self.last_backend = "gpu" if sequence.native else "hybrid"
+        try:
+            for i, def_path in enumerate(self.def_paths):
+                if self._cancel[0]:
+                    break
 
-            def pair_cb(frac, msg, _i=i, _n=n):
-                if progress_cb:
-                    progress_cb(0.90 * (_i / _n) + frac * (0.90 / _n), f"[{_i + 1}/{_n}] {msg}")
+                def pair_cb(frac, msg, _i=i, _n=n):
+                    if progress_cb:
+                        progress_cb(0.90 * (_i / _n) + frac * (0.90 / _n), f"[{_i + 1}/{_n}] {msg}")
 
-            pair_cb(0.0, f"Loading {os.path.basename(def_path)}…")
-            cur = _load_image(def_path)
-            if cur.shape != ref.shape:
-                raise ValueError(f"Shape mismatch: {def_path}")
+                pair_cb(0.0, f"Loading {os.path.basename(def_path)}…")
+                cur = _load_image(def_path)
+                if cur.shape != ref.shape:
+                    raise ValueError(f"Shape mismatch: {def_path}")
 
-            t0 = time.perf_counter()
-            # The CPU solver imports SciPy's interpolation/linear-algebra stack;
-            # defer that sizeable runtime until analysis genuinely starts.
-            from .rg_dic import run_rg_dic
-            source = mask
-            options = {}
-            if timeline is not None:
-                source = mask & timeline.mask(i)
-                options = dict(destination_mask=timeline.mask(i + 1),
-                               minimum_support=timeline.support)
-            dic = run_rg_dic(
-                prev_image, cur, source, self.params, **options,
-                seed_xy=seed_xy, progress_cb=pair_cb, cancel_flag=self._cancel,
-                guess_u=guess_u, guess_v=guess_v,
-            )
-            elapsed = time.perf_counter() - t0
+                t0 = time.perf_counter()
+                # The CPU solver imports SciPy's interpolation/linear-algebra stack;
+                # defer that sizeable runtime until analysis genuinely starts.
+                from .rg_dic import run_rg_dic
+                source = mask
+                options = {}
+                if timeline is None and self.params.mask_subsets_to_roi:
+                    options = dict(use_cuda=use_gpu, cuda_sequence=sequence)
+                elif timeline is not None:
+                    source = mask & timeline.mask(i)
+                    options = dict(destination_mask=timeline.mask(i + 1),
+                                   minimum_support=timeline.support, use_cuda=use_gpu,
+                                   cuda_sequence=sequence)
+                dic = run_rg_dic(
+                    prev_image, cur, source, self.params, **options,
+                    seed_xy=seed_xy, progress_cb=pair_cb, cancel_flag=self._cancel,
+                    guess_u=guess_u, guess_v=guess_v,
+                )
+                elapsed = time.perf_counter() - t0
 
-            valid = _finite_measurement_mask(dic.u, dic.v, dic.corr) & dic.analyzed
-            if timeline is None:
-                valid = self._apply_pair_roi(dyn_roi, i + 1, cur, valid, dic.u, dic.v)
-            else:
-                valid = _dynamic_measurement_mask(valid, options["destination_mask"], dic.u, dic.v)
+                valid = _finite_measurement_mask(dic.u, dic.v, dic.corr) & dic.analyzed
+                if timeline is None:
+                    valid = self._apply_pair_roi(dyn_roi, i + 1, cur, valid, dic.u, dic.v)
+                else:
+                    valid = _dynamic_measurement_mask(valid, options["destination_mask"], dic.u, dic.v)
 
-            if valid.any():
-                guess_u = float(np.median(dic.u[valid]))
-                guess_v = float(np.median(dic.v[valid]))
+                if valid.any():
+                    guess_u = float(np.median(dic.u[valid]))
+                    guess_v = float(np.median(dic.v[valid]))
 
-            result = self._pack_correlation_result(
-                def_path, dic.u, dic.v, dic.corr, valid, elapsed, fit_gradients=postprocess)
-            if result_cb is not None:
-                result_cb(i, result)
-            if retain_results:
-                self.results.append(result)
+                result = self._pack_correlation_result(
+                    def_path, dic.u, dic.v, dic.corr, valid, elapsed, fit_gradients=postprocess)
+                if result_cb is not None:
+                    result_cb(i, result)
+                if retain_results:
+                    self.results.append(result)
 
-            # Immediate-frame analysis: the current image becomes the next
-            # reference. Previous displacement is used only as a seed hint.
-            prev_image = cur
+                # Immediate-frame analysis: the current image becomes the next
+                # reference. Previous displacement is used only as a seed hint.
+                prev_image = cur
+
+        finally:
+            if sequence is not None:
+                sequence.close()
 
         if postprocess and not self._cancel[0] and self.results:
             self._compute_incremental_displacements()
@@ -865,7 +880,7 @@ class DICAnalysis:
                         0.90 * (i / n_frames) + (0.90 / n_frames) * 0.3,
                         f"[{i + 1}/{n_frames}] Native CUDA NCC seed search...")
 
-                    progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.6, f"[{i + 1}/{n_frames}] Growing Wavefront...")
+                    progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.6, f"[{i + 1}/{n_frames}] CUDA affine IC-GN wavefront...")
 
                 fields = gpu_solver.solve_frame(
                     cur_image, seed_idx=seed_idx,
@@ -874,7 +889,7 @@ class DICAnalysis:
 
             else:
                 if progress_cb:
-                    progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.5, f"[{i + 1}/{n_frames}] Batched temporal tracking...")
+                    progress_cb(0.90 * (i / n_frames) + (0.90 / n_frames) * 0.5, f"[{i + 1}/{n_frames}] CUDA affine IC-GN temporal tracking...")
 
                 fields = gpu_solver.solve_frame(cur_image, warm_start=True)
 
@@ -941,7 +956,11 @@ class DICAnalysis:
         """Apply the current frame's texture and manual masks at displaced centres."""
         if roi is None:
             return valid
-        return _dynamic_measurement_mask(valid, roi.mask(frame_index, image), u, v)
+        material = roi.mask(frame_index, image)
+        # The GUI can still be displaying the previous result as this pair finishes.
+        self._live_preview_masks = (*getattr(self, "_live_preview_masks", ())[-1:],
+                                    (frame_index, material))
+        return _dynamic_measurement_mask(valid, material, u, v)
 
     def _pack_correlation_result(
             self, path: str, u: np.ndarray, v: np.ndarray, corr: np.ndarray,
@@ -2526,6 +2545,7 @@ class DICAnalysis:
                 rescue_radius=self.params.rescue_radius,
                 shape_order=self.params.shape_order,
                 mask_subsets_to_roi=self.params.mask_subsets_to_roi,
+                minimum_support=self.params.minimum_support,
                 fps=self.fps,
                 # Datasets stay in the solver's native pixel units so a file
                 # round-trips exactly; the calibration rides along as metadata
@@ -3053,6 +3073,7 @@ class DICAnalysis:
                 "prefer_gpu": bool(getattr(self, "prefer_gpu", True)),
                 "shape_order": getattr(self.params, "shape_order", 1),
                 "mask_subsets_to_roi": getattr(self.params, "mask_subsets_to_roi", True),
+                "minimum_support": self.params.minimum_support,
 
                 # Save all specialized directories
                 "last_video_directory": getattr(self, "last_video_directory", os.path.expanduser("~")),
