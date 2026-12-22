@@ -211,7 +211,8 @@ def build_derived_cache(
                 valid.reshape(-1)[indices] = True
                 for window, gradients in iter_velocity_strains_multi_window(
                         u, v, valid, canonical_windows, spacing,
-                        use_gpu=use_gpu and spacing == 1):
+                        use_gpu=use_gpu and spacing == 1,
+                        edge_offset=int(correlation.attrs.get("edge_offset", 0))):
                     strains = accumulators[window].advance(
                         frame, valid, u, v, gradients)
                     derived = window_groups[window].create_group(
@@ -266,6 +267,7 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
                 if analysis.calibration.calibrated else 0.0),
             "display_unit": str(analysis.calibration.display_unit),
             "dynamic_roi": str(getattr(p, "dynamic_roi", "None")),
+            "edge_offset": int(p.edge_offset),
             "max_iter": int(p.max_iter),
             "conv_tol": float(p.conv_tol),
             "corr_cutoff": float(p.corr_cutoff),
@@ -590,6 +592,7 @@ class ParametricSweep:
             origin = (handle["strain_origin_mask"][:].astype(bool)
                       if "strain_origin_mask" in handle else roi)
             fps = float(handle.attrs.get("fps", 1.0))
+            offset = int(handle.attrs.get("edge_offset", 0))
             strain_start = int(handle.attrs.get("strain_start_frame", 0))
             frames = handle["correlations"]
             first = frames["frame_000000"]
@@ -616,7 +619,7 @@ class ParametricSweep:
         analysis.strain_start_frame = strain_start
         analysis.params = DICParams(
             subset_radius=case.subset_radius,
-            subset_spacing=case.grid_spacing,
+            subset_spacing=case.grid_spacing, edge_offset=offset,
             strain_window=max(int(getattr(case, "grid_spacing", 1)), 1))
         self._temporal_analyses[case_index] = analysis
         while len(self._temporal_analyses) > 1:

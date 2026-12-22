@@ -94,7 +94,11 @@ class ParametricPlot3D(QWidget):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event) -> None:
-        steps = event.angleDelta().y() / 120.0
+        steps = (event.pixelDelta().y() or event.angleDelta().y()) / 120.0
+        if not steps:
+            event.ignore()
+            return
+        steps = max(-4, min(4, steps))
         self._zoom = max(0.45, min(3.5, self._zoom * (1.12 ** steps)))
         self.update()
         event.accept()

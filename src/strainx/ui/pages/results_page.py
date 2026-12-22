@@ -473,7 +473,7 @@ class _TemporalHistoryTask(QRunnable):
                     np.asarray(result.Vx), np.asarray(result.Vy), valid,
                     self._strain_window,
                     self._analysis.params.subset_spacing,
-                    use_gpu=self._use_gpu)
+                    edge_offset=self._analysis.params.edge_offset, use_gpu=self._use_gpu)
                 for name in ("dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy",
                              "Exx_rate", "Exy_rate", "Eyy_rate",
                              "Eeff_rate"):
@@ -645,7 +645,7 @@ class ResultsPage(QWidget):
         disp_lay.setSpacing(8)
         top_outer.addLayout(disp_lay)
 
-        new_btn = QPushButton("← New session")
+        new_btn = QPushButton("New session")
         new_btn.setFixedWidth(120)
         new_btn.clicked.connect(self._wizard.new_session)
         top_lay.addWidget(new_btn)
@@ -679,9 +679,8 @@ class ResultsPage(QWidget):
 
         self._place_btn = QPushButton("＋ Place markers")
         self._place_btn.setCheckable(True)
-        self._place_btn.setFixedHeight(28)
-        self._place_btn.setToolTip(
-            "Click the image to drop a marker · drag to move · right-click or Del to remove")
+        self._place_btn.setMinimumHeight(32)
+        self._place_btn.setToolTip("Click to place a marker, drag to move it, or press Delete to remove it.")
         self._place_btn.setStyleSheet(
             f"QPushButton{{background:{C_CARD}; color:{C_TEXT}; border:1px solid {C_BORDER};"
             f" padding:3px 10px; border-radius:3px; font-size:11px;}}"
@@ -742,7 +741,7 @@ class ResultsPage(QWidget):
         self._cmap_combo.currentTextChanged.connect(self._refresh_overlay)
         disp_lay.addWidget(self._cmap_combo)
 
-        self._sym_chk = QCheckBox("Sym")
+        self._sym_chk = QCheckBox("Symmetric")
         self._sym_chk.setToolTip("Centre the colour scale on zero.")
         self._sym_chk.stateChanged.connect(self._refresh_overlay)
         disp_lay.addWidget(self._sym_chk)
@@ -767,7 +766,7 @@ class ResultsPage(QWidget):
             disp_lay.addWidget(sb)
 
         self._range_fit_btn = QPushButton("Fit")
-        self._range_fit_btn.setFixedWidth(40)
+        self._range_fit_btn.setMinimumWidth(48)
         self._range_fit_btn.setToolTip(
             "Set the limits from this frame, then keep them fixed.")
         self._range_fit_btn.setEnabled(False)
@@ -833,7 +832,7 @@ class ResultsPage(QWidget):
 
         # Right sidebar
         sidebar = QWidget()
-        sidebar.setFixedWidth(220)
+        sidebar.setMinimumWidth(266)
         sidebar.setObjectName("resultsSidebar")
         sidebar.setStyleSheet(
             f"QWidget#resultsSidebar{{background:{C_SURFACE};"
@@ -906,10 +905,7 @@ class ResultsPage(QWidget):
             v_lbl.setToolTip(tip)
             v_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(v_lbl, 1)
-            if index < 4:
-                stats_grid.addWidget(cell, index // 2, index % 2)
-            else:
-                stats_grid.addWidget(cell, index - 2, 0, 1, 2)
+            stats_grid.addWidget(cell, index, 0)
             self._stat_labels[stat] = v_lbl
         sb_lay.addLayout(stats_grid)
 
@@ -924,6 +920,9 @@ class ResultsPage(QWidget):
             f" border:1px solid {C_BORDER}; border-radius:3px; padding:6px;"
             f" font-family:'Fira Code','Cascadia Code',monospace;")
         sb_lay.addWidget(self._probe_lbl)
+        self._quality = QPushButton("Quality report")
+        self._quality.clicked.connect(self._quality_report)
+        sb_lay.addWidget(self._quality)
 
         sb_lay.addWidget(self._sep())
 
@@ -1089,7 +1088,13 @@ class ResultsPage(QWidget):
         sb_lay.addWidget(self._export_progress)
 
         sb_lay.addStretch()
-        body_lay.addWidget(sidebar)
+        from PyQt6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(296)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(sidebar)
+        body_lay.addWidget(scroll)
         root.addWidget(body, 1)
 
         # ── Bottom: temporal scrubber ─────────────────────────────────
@@ -1586,6 +1591,38 @@ class ResultsPage(QWidget):
         self._traj_latest_key = None
         self._traj_pending = None
         self._pair_cache.clear()
+
+    def _quality_report(self):
+        from strainx.ui.quality_report import QualityReport
+        self._play_btn.setChecked(False)
+        analysis = self._wizard.analysis
+        count = len(self._pair_list if self._pair_mode else analysis.results)
+        if not count:
+            return
+        field = self._field
+        factor, unit = self._unit_factor()
+
+        def read(case, i):
+            if self._pair_mode:
+                if self._pair_list[i][1] - self._pair_list[i][0] != span:
+                    raise ValueError("Compare pairs with the same temporal span.")
+                result = self._pair_result_at(i)
+                if result is None:
+                    raise ValueError("Pair is computing. Retry when ready.")
+            else:
+                result = analysis.results[i]
+            return np.asarray(getattr(result, field), dtype=float) * factor
+
+        span = (self._pair_list[self._frame][1] - self._pair_list[self._frame][0]
+                if self._pair_mode else 1)
+        params = analysis.params
+        window = self._pair_strain_window if self._pair_mode else params.strain_window
+        label = (f"Radius {params.subset_radius} px   Grid {params.subset_spacing} px   "
+                 f"Window {window} px   Span {span}   Offset {params.edge_offset} px")
+        dialog = QualityReport(self, FIELDS[field][0], unit, [label], self._frame,
+                               count, read, field not in _ACCUMULATED_STRAIN_FIELDS)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _show_frame(self, idx: int) -> None:
         """

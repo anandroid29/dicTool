@@ -136,7 +136,7 @@ class WizardStepper(QWidget):
 
     def __init__(self, steps: list[str], current_index: int = 0, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(60)
+        self.setFixedHeight(46)
         self.steps = steps
 
         layout = QHBoxLayout(self)
@@ -156,7 +156,7 @@ class WizardStepper(QWidget):
             if i < len(steps) - 1:
                 line = QFrame()
                 line.setFrameShape(QFrame.Shape.HLine)
-                line.setFixedWidth(40)
+                line.setFixedWidth(26)
                 self._lines.append(line)
                 layout.addWidget(line)
 
@@ -168,12 +168,12 @@ class WizardStepper(QWidget):
                 lbl.setStyleSheet(f"""
                     background-color: {C_ACCENT}; color: #ffffff;
                     font-weight: bold; font-size: 13px;
-                    border-radius:3px; padding: 6px 18px;
+                    border-radius:3px; padding: 6px 14px;
                 """)
             elif i < current_index:
-                lbl.setStyleSheet(f"color: {C_TEXT2}; font-weight: bold; font-size: 13px; padding: 6px 18px;")
+                lbl.setStyleSheet(f"color: {C_TEXT2}; font-weight: bold; font-size: 13px; padding: 6px 14px;")
             else:
-                lbl.setStyleSheet(f"color: {C_TEXT3}; font-weight: bold; font-size: 13px; padding: 6px 18px;")
+                lbl.setStyleSheet(f"color: {C_TEXT3}; font-weight: bold; font-size: 13px; padding: 6px 14px;")
 
         for i, line in enumerate(self._lines):
             if i < current_index:

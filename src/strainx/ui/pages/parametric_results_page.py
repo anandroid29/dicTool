@@ -303,6 +303,7 @@ class ParametricResultsPage(QWidget):
 
         select_row.addWidget(QLabel("Columns:"))
         self._columns = QSpinBox()
+        self._columns.setFixedWidth(58)
         self._columns.setRange(1, 6)
         self._columns.setValue(2)
         self._columns.setKeyboardTracking(False)
@@ -312,6 +313,7 @@ class ParametricResultsPage(QWidget):
         select_row.addWidget(self._columns)
         select_row.addWidget(QLabel("Rows:"))
         self._rows = QSpinBox()
+        self._rows.setFixedWidth(58)
         self._rows.setRange(1, 6)
         self._rows.setValue(3)
         self._rows.setKeyboardTracking(False)
@@ -336,7 +338,9 @@ class ParametricResultsPage(QWidget):
         select_row.addStretch()
         self._summary = QLabel()
         self._summary.setStyleSheet(f"color:{C_TEXT2};font-size:10px;")
-        select_row.addWidget(self._summary)
+        self._summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._summary.setMinimumWidth(100)
+        rows.addWidget(self._summary)
 
         display_row.addWidget(QLabel("Colormap:"))
         self._cmap = QComboBox()
@@ -418,6 +422,9 @@ class ParametricResultsPage(QWidget):
         title = QLabel("PARAMETERS TO VARY")
         title.setStyleSheet(
             f"color:{C_TEXT3};font-size:9px;font-weight:700;letter-spacing:1px;")
+        self._quality = QPushButton("Quality report")
+        self._quality.clicked.connect(self._quality_report)
+        side.addWidget(self._quality)
         side.addWidget(title)
         self._axis_x = QComboBox()
         for label, value in (("Subset radius r", "radius"),
@@ -482,6 +489,7 @@ class ParametricResultsPage(QWidget):
         self._summary_mode.addItem("Hover value", "probe")
         self._summary_mode.addItem("ROI mean", "mean")
         self._summary_mode.addItem("ROI median", "median")
+        self._summary_mode.addItem("ROI P95 |value|", "p95")
         self._summary_mode.currentIndexChanged.connect(
             lambda *_: self._update_plot(self._loaded, self._selected()))
         side.addStretch(1)
@@ -526,7 +534,7 @@ class ParametricResultsPage(QWidget):
         self._plot_stack.addWidget(self._plot_canvas)
         self._plot_stack.addWidget(self._plot_3d)
         self._probe_coordinate = None
-        self._plot_stack.setMinimumHeight(150)
+        self._plot_stack.setMinimumHeight(185)
         self._graph_area = QWidget()
         self._graph_area.setObjectName("parametricGraphArea")
         self._graph_area.setStyleSheet(
@@ -564,7 +572,8 @@ class ParametricResultsPage(QWidget):
         graph_body.setSpacing(8)
         graph_body.addWidget(self._plot_stack, 1)
         self._noise_graph_area = QWidget()
-        self._noise_graph_area.setFixedWidth(400)
+        self._noise_graph_area.setMinimumWidth(210)
+        self._noise_graph_area.setMaximumWidth(340)
         noise_layout = QVBoxLayout(self._noise_graph_area)
         noise_layout.setContentsMargins(0, 0, 0, 0)
         noise_layout.setSpacing(2)
@@ -680,6 +689,7 @@ class ParametricResultsPage(QWidget):
             self._compute_cancel[0] = True
         self._close_compute_progress()
         self._sweep = sweep
+        self._layout_key = None
         self._curve_noise_results = []
         self._probe_coordinate = self._latest_probe_coordinate = None
         self._probe_frozen = False
@@ -697,7 +707,7 @@ class ParametricResultsPage(QWidget):
         self._length_unit.blockSignals(False)
         self._pixel_size.blockSignals(False)
         self._compute_request = None
-        self._loaded_key = None
+        self._loaded_key, self._loaded = None, []
         self._force_background_load = self._defer_next_sweep_load
         self._defer_next_sweep_load = False
         # Normalized image-space view shared by every comparison card. It is
@@ -734,7 +744,7 @@ class ParametricResultsPage(QWidget):
                 "strain cache without rerunning correlation.")
         self._frame.setRange(0, max(0, sweep.frame_count - 1))
         self._update_fixed_visibility()
-        self.refresh()
+        self._data_changed()
 
     def _field_factor(self) -> tuple[float, str]:
         base_unit = PARAMETRIC_FIELDS[self.current_field][1]
@@ -937,16 +947,41 @@ class ParametricResultsPage(QWidget):
         self._global_ranges.clear()
         self._data_changed()
 
+    def _quality_report(self):
+        from strainx.ui.quality_report import QualityReport
+        self._play.setChecked(False)
+        selected = self._selected()
+        if not selected or self._compute_thread is not None:
+            QMessageBox.information(self, "Quality report", "Wait for a selection to load.")
+            return
+        field = self.current_field
+        factor, unit = self._field_factor()
+        cases = [f"{self._sweep.cases[c].label}   Window {w} px   Span {s}"
+                 for c, w, s in selected]
+
+        def read(index, i):
+            c, w, span = selected[index]
+            values, _ = self._sweep.frame_data(c, i, field, w, temporal_span=span)
+            return np.asarray(values, dtype=float) * factor
+
+        dialog = QualityReport(self, PARAMETRIC_FIELDS[field][0], unit, cases,
+                               self._frame.value(), self._sweep.frame_count, read,
+                               field not in ("Eeff_gl", "valid", "corr"))
+        dialog.exec()
+        dialog.deleteLater()
+
     def _field_changed(self, _field: str) -> None:
-        if (self.current_field == "corr" and any(
-                key[2] > 1 for key in self._selected())):
-            self._field_selector.set_field("u")
         self._data_changed()
 
     def _data_changed(self, *_args) -> None:
         if (self.current_field == "corr" and self._sweep is not None and
                 any(span > 1 for _, _, span in self._selected())):
-            self._field_selector.set_field("u", emit=False)
+            self._field_selector.set_field("valid", emit=False)
+        temporal = any(span > 1 for _, _, span in self._selected())
+        corr = self._field_btns["corr"]
+        corr.setEnabled(not temporal and "corr" in self._field_selector.available_fields)
+        corr.setToolTip("ZNSSD is available for single intervals only." if temporal
+                        else "ZNSSD correlation cost")
         self._loaded_key = None
         self.refresh()
 
@@ -1155,6 +1190,15 @@ class ParametricResultsPage(QWidget):
             progress.close()
             progress.deleteLater()
 
+    def _load_failed(self, error):
+        self._loaded_key, self._loaded = None, []
+        self._summary.setText(f"Could not load results: {error}")
+        self._play.setChecked(False)
+        self._colorbar_row.hide()
+        for panel in self._panels.values():
+            panel.hide()
+        self._update_plot([], [])
+
     def _poll_compute(self) -> None:
         while True:
             try:
@@ -1184,10 +1228,11 @@ class ParametricResultsPage(QWidget):
                         f"{self._compute_completed}/{self._compute_total} "
                         f"frames · ~{self._compute_percent}%")
             return
+        cancelled = self._compute_cancel is not None and self._compute_cancel[0]
         self._compute_thread = None
         self._compute_cancel = None
         self._close_compute_progress()
-        if request != self._compute_request:
+        if cancelled or request != self._compute_request:
             if self._compute_request is None:
                 self._compute_poll.stop()
             else:
@@ -1195,8 +1240,7 @@ class ParametricResultsPage(QWidget):
             return
         self._compute_poll.stop()
         if error is not None:
-            self._summary.setText(f"Could not compute selected results: {error}")
-            self._play.setChecked(False)
+            self._load_failed(error)
             return
         sweep, selected, frame, field, coverage = request
         self._loaded = loaded
@@ -1290,6 +1334,14 @@ class ParametricResultsPage(QWidget):
     def _reflow(self, *_args) -> None:
         if self._sweep is None:
             return
+        # Keep keyboard focus and active drags during frame-only updates.
+        layout_key = (tuple(sorted(self._visible_keys())), self._columns.value(),
+                      self._rows.value(), self._page_index, len(self._selected()))
+        if (getattr(self, "_layout_key", None) == layout_key and
+                all(k in self._panels and not self._panels[k].isHidden()
+                    for k in layout_key[0])):
+            return
+        self._layout_key = layout_key
         while self._grid_splitter.count():
             child = self._grid_splitter.widget(0)
             child.setParent(None)
@@ -1332,8 +1384,8 @@ class ParametricResultsPage(QWidget):
                 for key in visible_keys[row_start:row_start + columns]:
                     panel = self._panels.get(key)
                     if panel is not None:
-                        panel.show()
                         row_splitter.addWidget(panel)
+                        panel.show()
                 while row_splitter.count() < columns:
                     placeholder = QWidget()
                     placeholder.setObjectName("comparisonGridPlaceholder")
@@ -1391,6 +1443,10 @@ class ParametricResultsPage(QWidget):
         self._frame_text.setText(f"Frame {frame + 1} / {self._sweep.frame_count}")
         self._summary.setText(f"{len(selected)} parameter combinations")
         if not selected:
+            self._compute_request = None
+            if self._compute_cancel is not None:
+                self._compute_cancel[0] = True
+            self._loaded_key, self._loaded = None, []
             self._colorbar_row.hide()
             self._update_plot([], [])
             self._reflow()
@@ -1414,8 +1470,12 @@ class ParametricResultsPage(QWidget):
             if self._compute_cancel is not None:
                 self._compute_cancel[0] = True
 
-        loaded = self._load_current(selected)
-        limits = self._resolved_limits(loaded, selected)
+        try:
+            loaded = self._load_current(selected)
+            limits = self._resolved_limits(loaded, selected)
+        except (ValueError, OSError, KeyError, IndexError, RuntimeError) as exc:
+            self._load_failed(exc)
+            return
         factor, unit = self._field_factor()
         mode = ("sequence" if self._global_scale.isChecked() else
                 "fixed" if self._manual_scale.isChecked() else "frame")
@@ -1507,7 +1567,8 @@ class ParametricResultsPage(QWidget):
             self._update_inline_probes()
             return
         if self._summary_mode.currentData() == "probe":
-            self._probe_plot_timer.start()
+            if not self._probe_plot_timer.isActive():
+                self._probe_plot_timer.start()
 
     def _set_probe_frozen(self, frozen):
         if self._sweep is None or (frozen and self._probe_coordinate is None):
@@ -1534,11 +1595,12 @@ class ParametricResultsPage(QWidget):
         factor, unit = self._field_factor()
         cases = {key: self._sweep.cases[key[0]] for key in selected}
         points = []
+        preview = self._summary_mode.currentData() == "probe" and self._probe_coordinate is None
         for key, values, _path in loaded:
             if key not in cases:
                 continue
             case = cases[key]
-            mode = self._summary_mode.currentData()
+            mode = "median" if preview else self._summary_mode.currentData()
             if mode == "probe":
                 if self._probe_coordinate is None:
                     continue
@@ -1554,8 +1616,12 @@ class ParametricResultsPage(QWidget):
                 finite = finite_values(values)
                 if not finite.size:
                     continue
-                scalar = (float(np.mean(finite)) if mode == "mean" else
-                          float(np.median(finite)))
+                if self.current_field == "valid":
+                    scalar = float(finite.size)
+                elif mode == "p95":
+                    scalar = float(np.percentile(np.abs(finite), 95))
+                else:
+                    scalar = float(np.mean(finite) if mode == "mean" else np.median(finite))
             variables = {"radius": case.subset_radius,
                          "grid": case.grid_spacing,
                          "window": key[1], "temporal": key[2]}
@@ -1563,22 +1629,27 @@ class ParametricResultsPage(QWidget):
             y_key = self._axis_y.currentData()
             y = variables[y_key] if y_key is not None else None
             points.append((x, y, scalar * factor))
-        self._update_curve_noise(points, selected, unit)
+        self._update_curve_noise([] if preview else points, selected, unit)
         field_label = PARAMETRIC_FIELDS[self.current_field][0]
+        summary = "ROI median (hover to probe)" if preview else self._summary_mode.currentText()
+        if self.current_field == "valid" and (preview or self._summary_mode.currentData() != "probe"):
+            field_label, summary = "Valid centres", "count"
         title = (f"{field_label} · "
-                 f"{self._summary_mode.currentText()} · frame "
+                 f"{summary} · frame "
                  f"{self._frame.value() + 1}")
         value_label = field_label
         if unit:
             value_label += f" [{unit}]"
+        colors = self._shared_colorbar._colors
+        limits = self._shared_colorbar._vmin, self._shared_colorbar._vmax
+        if points and (field_label == "Valid centres" or self._summary_mode.currentData() == "p95"):
+            limits = 0.0, max(1e-12, max(item[2] for item in points))
         if use_3d:
             self._plot_stack.setCurrentWidget(self._plot_3d)
             self._plot_3d.set_data(
                 points, title, self._axis_x.currentText(),
                 self._axis_y.currentText(), value_label,
-                colors=self._shared_colorbar._colors,
-                limits=(self._shared_colorbar._vmin,
-                        self._shared_colorbar._vmax),
+                colors=colors, limits=limits,
                 mark_out_of_range=self._flag_clipped.isChecked())
             return
 
@@ -1592,9 +1663,7 @@ class ParametricResultsPage(QWidget):
             curve = [(px, float(np.mean(values)))
                      for px, values in sorted(grouped.items())]
             colors = [render.sample_colorbar(
-                value, self._shared_colorbar._vmin,
-                self._shared_colorbar._vmax,
-                self._shared_colorbar._colors,
+                value, *limits, colors,
                 self._flag_clipped.isChecked()) for _px, value in curve]
             plot_colors = [tuple(channel / 255 for channel in color)
                            for color in colors]
@@ -1603,11 +1672,15 @@ class ParametricResultsPage(QWidget):
             axes.scatter([p[0] for p in curve], [p[1] for p in curve],
                          c=plot_colors, edgecolors="#e6e8ea",
                          linewidths=0.7, zorder=3)
-            axes.set_ylabel(value_label)
+            axes.set_ylabel(value_label.replace(" [", "\n[") if len(value_label) > 21 else value_label)
             axes.set_xlabel(self._axis_x.currentText())
-            axes.set_title(title)
+            axes.set_title(f"{summary}   /   Frame {self._frame.value()+1}")
         else:
-            axes.text(0.5, 0.5, "No finite values for this selection",
+            message = ("No matching cases. Adjust the parameter ranges." if not selected else
+                       "Move over a valid centre or select ROI median." if
+                       self._summary_mode.currentData() == "probe" else
+                       "No finite values for this selection")
+            axes.text(0.5, 0.5, message, color=C_TEXT2,
                       ha="center", va="center", transform=axes.transAxes)
         self._plot_canvas.draw_idle()
 
@@ -1617,7 +1690,7 @@ class ParametricResultsPage(QWidget):
             self._plot_figure.subplots(1, count, squeeze=False)
         self._plot_figure.set_facecolor(C_CARD)
         self._plot_figure.subplots_adjust(
-            left=0.07, right=0.98, bottom=0.22, top=0.77, wspace=0.28)
+            left=0.14, right=0.96, bottom=0.27, top=0.82, wspace=0.28)
         if self._plot_figure._suptitle is not None:
             self._plot_figure._suptitle.set_text("")
         axes = self._plot_figure.axes
@@ -1625,6 +1698,11 @@ class ParametricResultsPage(QWidget):
         for axis in axes:
             axis.clear()
             axis.set_facecolor(C_CARD)
+            axis.grid(axis="y", color=C_BORDER, linewidth=.6)
+            axis.set_axisbelow(True)
+            axis.title.set_fontsize(10)
+            axis.yaxis.label.set_fontsize(9)
+            axis.xaxis.label.set_fontsize(9)
             axis.tick_params(colors=C_TEXT2, labelsize=8)
             axis.xaxis.label.set_color(C_TEXT)
             axis.yaxis.label.set_color(C_TEXT)

@@ -83,6 +83,7 @@ class DICParams:
     # higher noise sensitivity -- it needs a well-textured, reasonably large
     # subset to be worth using.
     shape_order: int = 1
+    edge_offset: int = 0
 
     # strain_window is a half-width in PIXELS, but the least-squares plane fit
     # behind every strain field only ever sees correlation GRID points, which

@@ -119,6 +119,7 @@ def load_source(path: Path, max_frames: int | None = None):
         "reference_sha256": _sha256(reference),
         "static_roi_sha256": _sha256(static_roi),
         "roi_sha256": roi_hash,
+        "edge_offset": int(attrs.get("edge_offset", 0)),
     }
     return reference, deformed, roi, origin, attrs, signature
 
@@ -185,6 +186,7 @@ class CorrelationCacheWriter:
         h = self.handle
         h.attrs.update({
             "sweep_cache_schema": SWEEP_SCHEMA,
+            "edge_offset": int(attrs.get("edge_offset", 0)),
             "sweep_complete": False,
             "source_hdf5": source_signature["path"],
             "source_size": source_signature["size"],
@@ -280,6 +282,7 @@ def cache_is_complete(path: Path, signature: dict[str, Any],
             return bool(
                 handle.attrs.get("sweep_complete", False)
                 and int(handle.attrs.get("sweep_cache_schema", -1)) == SWEEP_SCHEMA
+                and int(handle.attrs.get("edge_offset", 0)) == signature.get("edge_offset", 0)
                 and int(handle.attrs.get("subset_radius", -1)) == radius
                 and int(handle.attrs.get("subset_spacing", -1)) == spacing
                 and int(handle.attrs.get("frame_count", -1)) == signature["frame_count"]

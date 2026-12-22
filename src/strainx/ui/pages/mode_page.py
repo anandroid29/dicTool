@@ -33,11 +33,6 @@ class _ModeCard(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)
-        tag = QLabel(eyebrow.upper())
-        tag.setStyleSheet(
-            f"color:{C_TEXT3};font-size:9px;font-weight:700;letter-spacing:1px;"
-            "background:transparent;border:none;")
-        layout.addWidget(tag)
         heading = QLabel(title)
         heading.setWordWrap(True)
         heading.setStyleSheet(
@@ -70,9 +65,17 @@ class _ModeCard(QFrame):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if self._enabled and event.button() == Qt.MouseButton.LeftButton:
+        self._pressed = event.button() == Qt.MouseButton.LeftButton
+        if self._pressed:
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        activate = (getattr(self, "_pressed", False) and
+                    event.button() == Qt.MouseButton.LeftButton and
+                    self.rect().contains(event.position().toPoint()))
+        self._pressed = False
+        if activate and getattr(self, "_enabled", True):
             self.clicked.emit()
-        super().mousePressEvent(event)
 
 
 class ModePage(QWidget):
@@ -88,23 +91,15 @@ class ModePage(QWidget):
         root.setContentsMargins(64, 42, 64, 54)
         root.setSpacing(18)
 
-        eyebrow = QLabel("STRAINX")
-        eyebrow.setStyleSheet(
-            f"color:{C_ACCENT};font-size:10px;font-weight:700;letter-spacing:1.8px;")
-        root.addWidget(eyebrow)
-        title = QLabel("How do you want to analyse your data?")
+        title = QLabel("CutCorr")
         title.setStyleSheet(f"color:{C_TEXT};font-size:32px;font-weight:750;")
         root.addWidget(title)
-        subtitle = QLabel(
-            "Choose the type of analysis that best fits your data and goals.")
-        subtitle.setStyleSheet(f"color:{C_TEXT2};font-size:13px;")
-        root.addWidget(subtitle)
         root.addSpacing(16)
 
         cards = QHBoxLayout()
         cards.setSpacing(16)
         single = _ModeCard(
-            "One dataset", "Single analysis mode",
+            "One dataset", "Single analysis",
             "Measure displacement and strain in one image sequence using a "
             "single set of analysis parameters.", "Start single analysis")
         single.clicked.connect(lambda: wizard.select_mode("single"))
@@ -116,11 +111,6 @@ class ModePage(QWidget):
             "Start parametric analysis")
         parametric.clicked.connect(lambda: wizard.select_mode("parametric"))
         cards.addWidget(parametric)
-        bulk = _ModeCard(
-            "Multiple datasets", "Bulk analysis",
-            "Apply the same analysis settings to several image sequences.",
-            "Coming soon", enabled=False)
-        cards.addWidget(bulk)
         saved = _ModeCard(
             "Saved results", "Load HDF5",
             "Continue exploring results from a previous single or parametric "
@@ -129,10 +119,3 @@ class ModePage(QWidget):
         cards.addWidget(saved)
         root.addLayout(cards)
         root.addStretch()
-
-        note = QLabel(
-            "Bulk analysis is not available yet.")
-        note.setStyleSheet(
-            f"color:{C_TEXT3};font-size:10px;background:{C_SURFACE};"
-            f"border:1px solid {C_BORDER};border-radius:3px;padding:9px;")
-        root.addWidget(note)

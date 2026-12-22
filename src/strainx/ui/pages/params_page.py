@@ -178,7 +178,9 @@ class ParamsPage(QWidget):
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
 
-        back = QPushButton("← Back")
+        from PyQt6.QtWidgets import QStyle
+        back = QPushButton("Back")
+        back.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
         back.setFixedWidth(90)
         back.clicked.connect(self._wizard.go_before_params)
         top_lay.addWidget(back)
@@ -198,6 +200,7 @@ class ParamsPage(QWidget):
 
         # Left: canvas preview
         self._canvas = ImageCanvas()
+        self._canvas.seed_enabled = False
         self._canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
                                    QSizePolicy.Policy.Expanding)
         body_lay.addWidget(self._canvas, 1)
@@ -312,6 +315,13 @@ class ParamsPage(QWidget):
             "Must cover at least 3 grid points across, i.e. keep the radius\n"
             "at least equal to the subset spacing, or strains may be empty.",
             self._field_strain, "px"))
+        self._edge_offset = spin(0, 200, params.edge_offset, 1)
+        self._edge_offset.valueChanged.connect(self._on_param_changed)
+        right_lay.addLayout(_param_row(
+            "ROI edge offset", "Narrow edge windows and shift unsupported fits inward by up to this distance. "
+            "Try one grid spacing. Zero keeps centred fits only. "
+            "Limited to the strain radius. Never expands the material mask.",
+            self._edge_offset, "px"))
 
         self._sp_temporal = spin(1, 10000, 1, 1)
         self._range_temporal = _RangeEditor(1, 10000, 1, 1, 1)
@@ -624,6 +634,7 @@ class ParamsPage(QWidget):
             (self._sp_radius, p.subset_radius),
             (self._sp_spacing, p.subset_spacing),
             (self._sp_strain, p.strain_window),
+            (self._edge_offset, p.edge_offset),
             (self._sp_maxiter, p.max_iter),
             (self._sp_tol, p.conv_tol),
             (self._sp_cutoff, p.corr_cutoff),
@@ -703,6 +714,7 @@ class ParamsPage(QWidget):
             p.subset_radius  = self._sp_radius.value()
             p.subset_spacing = self._sp_spacing.value()
             p.strain_window  = self._sp_strain.value()
+        p.edge_offset = self._edge_offset.value()
         p.max_iter       = self._sp_maxiter.value()
         p.conv_tol       = self._sp_tol.value()
         p.corr_cutoff    = self._sp_cutoff.value()
@@ -953,6 +965,7 @@ class ParamsPage(QWidget):
             (self._sp_radius, p.subset_radius),
             (self._sp_spacing, p.subset_spacing),
             (self._sp_strain, p.strain_window),
+            (self._edge_offset, p.edge_offset),
             (self._sp_maxiter, p.max_iter),
             (self._sp_search, p.search_radius),
             (self._sp_tol, p.conv_tol),

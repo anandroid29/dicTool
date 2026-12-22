@@ -21,6 +21,39 @@ from strainx.ui.image_canvas import ImageCanvas, ROITool, OUTSIDE_ROI_COLOR
 from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
 
 
+def _drawing_icon(tool):
+    from PyQt6.QtGui import QIcon, QPainter, QPen, QPixmap, QPolygon
+    from PyQt6.QtCore import QPoint
+    icon = QPixmap(40, 40)
+    icon.fill(Qt.GlobalColor.transparent)
+    p = QPainter(icon)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor("#f0f4fa"), 3))
+    if tool == ROITool.RECTANGLE:
+        p.drawRect(5, 8, 30, 24)
+    elif tool == ROITool.CIRCLE:
+        p.drawEllipse(5, 5, 30, 30)
+    elif tool == ROITool.POLYGON:
+        p.drawPolygon(QPolygon([QPoint(5, 15), QPoint(21, 4), QPoint(35, 16),
+                                QPoint(29, 35), QPoint(8, 30)]))
+    elif tool == ROITool.BRUSH:
+        p.drawLine(16, 24, 34, 5)
+        p.drawEllipse(5, 22, 13, 13)
+    elif tool == ROITool.ERASE:
+        p.drawPolygon(QPolygon([QPoint(4, 24), QPoint(22, 5), QPoint(36, 18),
+                                QPoint(21, 34), QPoint(14, 34)]))
+        p.drawLine(10, 18, 24, 31)
+    else:
+        p.drawLine(6, 6, 34, 34)
+        p.drawLine(6, 6, 6, 23)
+        p.drawLine(6, 6, 23, 6)
+        p.drawLine(34, 34, 17, 34)
+        p.drawLine(34, 34, 34, 17)
+    p.end()
+    icon.setDevicePixelRatio(2)
+    return QIcon(icon)
+
+
 if TYPE_CHECKING:
     from strainx.ui.wizard import Wizard
 
@@ -117,7 +150,9 @@ class DynamicROIPage(QWidget):
             f"border-bottom:1px solid {C_BORDER};}}")
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
-        back = QPushButton("← Back")
+        from PyQt6.QtWidgets import QStyle
+        back = QPushButton("Back")
+        back.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
         back.setFixedWidth(90)
         back.clicked.connect(self._wizard.go_roi)
         top_lay.addWidget(back)
@@ -998,6 +1033,12 @@ class DynamicROIPage(QWidget):
         buttons = {}
         for label, value in choices:
             button = QPushButton(label)
+            if isinstance(value, ROITool):
+                button.setAccessibleName(label)
+                button.setToolTip(label)
+                button.setIcon(_drawing_icon(value))
+                button.setIconSize(QSize(18, 18))
+                button.setText("")
             button.setCheckable(True)
             button.setFixedHeight(height)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -1022,7 +1063,10 @@ class DynamicROIPage(QWidget):
                 QKeySequence.SequenceFormat.NativeText)
             for widget in widgets:
                 existing = widget.toolTip().strip()
-                suffix = f"Shortcut: {readable}"
+                portable = QKeySequence(keys).toString(QKeySequence.SequenceFormat.PortableText)
+                suffix = f"Shortcut: {portable}"
+                if readable != portable:
+                    suffix += f" ({readable})"
                 widget.setToolTip(
                     f"{existing}\n\n{suffix}" if existing else suffix)
 

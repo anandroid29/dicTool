@@ -95,16 +95,60 @@ def _drop_outvoted(samples, kinds):
     forest gives a rule of its own, whatever its share of the samples.
     """
     scaled = np.float32((samples - samples.mean(0)) / (samples.std(0) + 1e-6))
-    nearest = cv2.ml.KNearest_create()
-    nearest.train(scaled, cv2.ml.ROW_SAMPLE, np.float32(kinds))
+    if not hasattr(cv2, "ml"):
+        from scipy.spatial import cKDTree
+        indices = cKDTree(scaled).query(scaled, k=min(_NEIGHBOURS + 1, len(kinds)))[1]
+        labels = kinds[indices[:, 1:]]
+    else:
+        nearest = cv2.ml.KNearest_create()
+        nearest.train(scaled, cv2.ml.ROW_SAMPLE, np.float32(kinds))
     # The closest match is the pixel itself.
-    labels = nearest.findNearest(scaled, min(_NEIGHBOURS + 1, len(kinds)))[2][:, 1:]
+        labels = nearest.findNearest(scaled, min(_NEIGHBOURS + 1, len(kinds)))[2][:, 1:]
     keep = (labels == kinds[:, None]).mean(1) >= .5
     for kind in np.unique(kinds):
         own = kinds == kind
         if not keep[own].any():     # the only strokes of a class always count
             keep |= own
     return samples[keep], kinds[keep]
+
+
+def _tree(samples, labels, rng, depth=0):
+    """Small randomized classification tree for OpenCV builds without ml."""
+    if depth == 6 or len(labels) < 40 or np.all(labels == labels[0]):
+        return np.bincount(labels).argmax() == MATERIAL
+    best = None
+    n = len(labels)
+    counts = np.arange(1, n, dtype=float)
+    for column in rng.choice(samples.shape[1], 5, replace=False):
+        order = samples[:, column].argsort()
+        x = samples[order, column]
+        # Minimize weighted Gini impurity across all painted classes.
+        score = np.zeros_like(counts)
+        for kind in np.unique(labels):
+            positive = np.cumsum(labels[order] == kind)
+            left = positive[:-1]
+            score += left**2 / counts + (positive[-1] - left)**2 / (n - counts)
+        score[x[1:] == x[:-1]] = -1
+        i = score.argmax()
+        if score[i] >= 0 and (best is None or score[i] > best[0]):
+            best = score[i], column, (float(x[i]) + float(x[i+1])) / 2
+    if best is None:
+        return np.mean(labels == MATERIAL) >= .5
+    _, column, threshold = best
+    side = samples[:, column].astype(float) < threshold
+    return (column, threshold, *(_tree(samples[m], labels[m], rng, depth + 1)
+                                for m in (side, ~side)))
+
+
+def _predict(tree, rows):
+    if not isinstance(tree, tuple):
+        return np.full(len(rows), tree, dtype=bool)
+    column, threshold, left, right = tree
+    side = rows[:, column].astype(float) < threshold
+    out = np.empty(len(rows), bool)
+    out[side] = _predict(left, rows[side])
+    out[~side] = _predict(right, rows[~side])
+    return out
 
 
 class PaintModel:
@@ -132,6 +176,12 @@ class PaintModel:
             samples.append(pixels[chosen])
             kinds.append(np.full(len(chosen), kind, np.int32))
         samples, kinds = _drop_outvoted(np.vstack(samples), np.concatenate(kinds))
+        if not hasattr(cv2, "ml"):
+            self.trees = []
+            for _ in range(31):
+                ids = rng.integers(len(kinds), size=len(kinds))
+                self.trees.append(_tree(samples[ids], kinds[ids], rng))
+            return
         self.forest = cv2.ml.RTrees_create()
         # Keep the trees coarse, or a few stray pixels would earn a rule of their own.
         self.forest.setMaxDepth(6)
@@ -146,8 +196,12 @@ class PaintModel:
     def mask(self, prepared, shape):
         gray, blank, features = prepared
         rows = features.reshape(-1, features.shape[2])
-        kinds = np.concatenate(list(_POOL.map(lambda part: self.forest.predict(part)[1],
-                                              np.array_split(rows, _WORKERS))))
+        if hasattr(self, "trees"):
+            votes = sum(_predict(tree, rows).astype(np.int16) for tree in self.trees)
+            kinds = np.where(votes > len(self.trees) // 2, MATERIAL, AIR)
+        else:
+            kinds = np.concatenate(list(_POOL.map(
+                lambda part: self.forest.predict(part)[1], np.array_split(rows, _WORKERS))))
         material = _tidy((kinds.reshape(gray.shape) == MATERIAL) & ~blank)
         material = _tidy(_snap(gray, material) & ~blank)
         return cv2.resize(np.float32(material), shape[::-1],

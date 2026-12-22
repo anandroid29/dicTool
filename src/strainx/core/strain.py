@@ -51,6 +51,62 @@ def connected_support_labels(valid: np.ndarray, grid_spacing: int = 1):
     return label(support, structure=np.ones((3, 3), dtype=np.uint8))
 
 
+def _refine_boundary(gradients, u, v, valid, radius, step, offset, pixel_scale=1):
+    """Narrow a truncated fit at the outermost measured centres.
+
+    On a sparse lattice step is one cell and pixel_scale converts derivatives
+    back to pixels. Keep the original plane if the smaller fit lacks support.
+    """
+    shift = min(radius // step - 1, int(offset) // (step * pixel_scale))
+    if shift <= 0:
+        return
+    y, x = np.nonzero(valid)
+    padded = np.pad(valid, step)
+    edge = ~(padded[y, x + step] & padded[y + 2*step, x + step] &
+             padded[y + step, x] & padded[y + step, x + 2*step])
+    if not edge.any():
+        return
+    small = compute_velocity_strains(u, v, valid, radius - shift * step, step)
+    y, x = y[edge], x[edge]
+    supported = np.isfinite(small["Eeff_rate"][y, x])
+    y, x = y[supported], x[supported]
+    for output, key in zip(gradients, ("dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy")):
+        output[y, x] = small[key][y, x] / pixel_scale
+
+
+def _offset_windows(gradients, valid, labels, radius, spacing, offset):
+    """Use a shifted plane only when the centred fit is undefined.
+
+    The derivative of a plane is constant. Restrict the shift so the
+    target belongs to the source window and never chain recovered fits.
+    """
+    limit = min(radius, int(offset))
+    if limit < spacing:
+        return
+    fitted = valid & np.isfinite(gradients[0])
+    y, x = np.nonzero(valid & ~fitted)
+    if not len(y):
+        return
+    # Search along eight grid directions, stopping each ray at a gap.
+    directions = [(0, 1), (0, -1), (1, 0), (-1, 0),
+                  (1, 1), (1, -1), (-1, 1), (-1, -1)]
+    active = np.ones((len(directions), len(y)), bool)
+    pending = np.ones(len(y), bool)
+    for step in range(spacing, limit + 1, spacing):
+        for i, (dy, dx) in enumerate(directions):
+            a, b = y + dy * step, x + dx * step
+            active[i] &= pending & (a >= 0) & (a < valid.shape[0]) & (b >= 0) & (b < valid.shape[1])
+            k = np.flatnonzero(active[i])
+            same = valid[a[k], b[k]] & (labels[a[k], b[k]] == labels[y[k], x[k]])
+            active[i, k] = same
+            k = k[same & fitted[a[k], b[k]]]
+            for field in gradients:
+                field[y[k], x[k]] = field[a[k], b[k]]
+            pending[k] = False
+        if not pending.any():
+            break
+
+
 def iter_velocity_strains_multi_window(
     Vx: np.ndarray,
     Vy: np.ndarray,
@@ -58,6 +114,7 @@ def iter_velocity_strains_multi_window(
     strain_windows,
     grid_spacing: int = 1,
     use_gpu: bool = False,
+    edge_offset: int = 0,
 ):
     """Yield exact plane-fit gradients for many windows from shared integrals.
 
@@ -75,7 +132,7 @@ def iter_velocity_strains_multi_window(
     if use_gpu:
         for radius in windows:
             yield radius, compute_velocity_strains(
-                Vx, Vy, valid, radius, grid_spacing, use_gpu=True)
+                Vx, Vy, valid, radius, grid_spacing, use_gpu=True, edge_offset=edge_offset)
         return
     shape = Vx.shape
 
@@ -189,6 +246,10 @@ def iter_velocity_strains_multi_window(
             for output, values in zip(gradients, fitted):
                 keep = enough & np.isfinite(values)
                 output[keep] = values[keep]
+        _offset_windows(gradients, valid_lattice, labels, lattice_radius,
+                        1, edge_offset // spacing)
+        _refine_boundary(gradients, Vx_lattice, Vy_lattice, valid_lattice,
+                         lattice_radius, 1, edge_offset, spacing)
         expanded = []
         for values in gradients:
             full = np.full(shape, np.nan, dtype=np.float64)
@@ -213,6 +274,7 @@ def compute_velocity_strains(
     strain_window: int,
     grid_spacing: int = 1,
     use_gpu: bool = False,
+    edge_offset: int = 0,
 ) -> dict[str, np.ndarray]:
     """Fit velocity gradients using finite points from one material region.
 
@@ -326,6 +388,8 @@ def compute_velocity_strains(
             keep = enough & np.isfinite(values)
             output[keep] = values[keep]
 
+    _offset_windows(gradients, valid, labels, r, max(1, grid_spacing), edge_offset)
+    _refine_boundary(gradients, Vx, Vy, valid, r, max(1, grid_spacing), edge_offset)
     dVx_dx, dVx_dy, dVy_dx, dVy_dy = gradients
 
     # Rate of Deformation Tensor D = 0.5 * (L + L^T)

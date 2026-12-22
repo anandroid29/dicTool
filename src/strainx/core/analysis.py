@@ -988,7 +988,7 @@ class DICAnalysis:
         fitted = compute_velocity_strains(
             u, v, np.asarray(valid, dtype=bool),
             self.params.effective_strain_window(),
-            self.params.subset_spacing)
+            self.params.subset_spacing, edge_offset=self.params.edge_offset)
         return {
             "du_dx": _result_f32(fitted["dVx_dx"]),
             "du_dy": _result_f32(fitted["dVx_dy"]),
@@ -1322,7 +1322,7 @@ class DICAnalysis:
                 rates = compute_velocity_strains(
                     res.Vx, res.Vy, valid,
                     self.params.effective_strain_window(),
-                    self.params.subset_spacing)
+                    self.params.subset_spacing, edge_offset=self.params.edge_offset)
 
             # Exx_rate and Eyy_rate are exactly the corresponding diagonal
             # velocity gradients, so share those arrays too.
@@ -1770,7 +1770,7 @@ class DICAnalysis:
             lock = threading.RLock()
             self._temporal_gradient_cache = cache
             self._temporal_gradient_lock = lock
-        key = (id(result), int(strain_window), bool(use_gpu))
+        key = (id(result), int(strain_window), self.params.edge_offset, bool(use_gpu))
         with lock:
             hit = cache.get(key)
             if hit is not None:
@@ -1783,7 +1783,8 @@ class DICAnalysis:
                      (np.isfinite(result.u) & np.isfinite(result.v)))
             fitted = compute_velocity_strains(
                 np.asarray(result.u), np.asarray(result.v), valid,
-                strain_window, self.params.subset_spacing, use_gpu=use_gpu)
+                strain_window, self.params.subset_spacing, use_gpu=use_gpu,
+                edge_offset=self.params.edge_offset)
             names = ("dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy")
             dense = [np.asarray(fitted[name]) for name in names]
             complete = np.logical_and.reduce(
@@ -1863,7 +1864,7 @@ class DICAnalysis:
             id(self.results[-1]) if self.results else 0,
         )
         key = (result_signature, first, limit,
-               int(strain_window), bool(use_gpu),
+               int(strain_window), self.params.edge_offset, bool(use_gpu),
                int(getattr(self, "strain_start_frame", 0)),
                id(getattr(self, "_strain_origin_mask", None)))
         with lock:
@@ -2097,7 +2098,8 @@ class DICAnalysis:
             # pair-specific spatial window.
             from .strain import compute_velocity_strains
             rates = compute_velocity_strains(
-                Vx, Vy, ok, pair_window, spacing, use_gpu=use_gpu)
+                Vx, Vy, ok, pair_window, spacing, use_gpu=use_gpu,
+                edge_offset=self.params.edge_offset)
             dVx_dx = rates["dVx_dx"]
             dVx_dy = rates["dVx_dy"]
             dVy_dx = rates["dVy_dx"]
@@ -2538,6 +2540,7 @@ class DICAnalysis:
                 subset_radius=self.params.subset_radius,
                 subset_spacing=self.params.subset_spacing,
                 strain_window=self.params.strain_window,
+                edge_offset=self.params.edge_offset,
                 max_iter=self.params.max_iter,
                 conv_tol=self.params.conv_tol,
                 corr_cutoff=self.params.corr_cutoff,
@@ -2721,6 +2724,7 @@ class DICAnalysis:
 
             self.params.subset_radius = int(f.attrs.get("subset_radius", self.params.subset_radius))
             self.params.subset_spacing = int(f.attrs.get("subset_spacing", self.params.subset_spacing))
+            self.params.edge_offset = int(f.attrs.get("edge_offset", 0))
             self.params.strain_window = int(f.attrs.get("strain_window", self.params.strain_window))
             for name, cast in (("max_iter", int), ("conv_tol", float),
                                ("corr_cutoff", float), ("search_radius", int),
@@ -3061,6 +3065,7 @@ class DICAnalysis:
                 "subset_radius": self.params.subset_radius,
                 "subset_spacing": self.params.subset_spacing,
                 "strain_window": self.params.strain_window,
+                "edge_offset": self.params.edge_offset,
                 "max_iter": self.params.max_iter,
                 "conv_tol": self.params.conv_tol,
                 "corr_cutoff": self.params.corr_cutoff,

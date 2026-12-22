@@ -1,6 +1,8 @@
-# strainX
+# CutCorr
 
-strainX is an application for 2D Digital Image Correlation (DIC). It tracks a surface (preferably speckled) through an image sequence and reports displacement, velocity, strain, and strain-rate fields. 
+[Measurement guide and validation](docs/measurement-guide.md)
+
+CutCorr is an application for 2D Digital Image Correlation (DIC). It tracks a surface (preferably speckled) through an image sequence and reports displacement, velocity, strain, and strain-rate fields.
 For those having a Nvidia Graphics card, we have added support for GPU acceleration using native C++/CUDA
 integration for the backend. (GPU version needs compilation, scripts provided)
 

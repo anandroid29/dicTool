@@ -124,7 +124,7 @@ class AnalysisPage(QWidget):
         self._log.setStyleSheet(
             f"QPlainTextEdit {{ background:{C_CARD}; color:{C_TEXT2}; "
             f"border:1px solid {C_BORDER}; border-radius:3px; "
-            "font-family:Consolas,monospace; font-size:10px; padding:5px; }}")
+            "font-family:Consolas,monospace; font-size:10px; padding:5px; }")
         body_lay.addWidget(self._log)
 
         # Status text
@@ -141,7 +141,8 @@ class AnalysisPage(QWidget):
         self._elapsed_lbl  = _stat_label("Elapsed", "0:00")
         self._frames_lbl   = _stat_label("Frames",  "0 / 0")
 
-        for w in (self._elapsed_lbl, self._frames_lbl):
+        self._eta = _stat_label("Est. remaining", "—")
+        for w in (self._elapsed_lbl, self._eta, self._frames_lbl):
             stats_row.addWidget(w)
 
         body_lay.addLayout(stats_row)
@@ -203,6 +204,7 @@ class AnalysisPage(QWidget):
         self._worker_error = None
         self._stop_requested = False
         self._progress_queue = queue.SimpleQueue()
+        self._eta.findChild(QLabel, "value").setText("—")
         self._t_start = time.perf_counter()
         self._timer.start()
 
@@ -617,6 +619,10 @@ class AnalysisPage(QWidget):
 
     def _tick_elapsed(self) -> None:
         s = int(time.perf_counter() - self._t_start)
+        progress = self._process_pbar.value() / self._process_pbar.maximum()
+        remaining = round(s * (1 - progress) / progress) if progress > 0 else 0
+        self._eta.findChild(QLabel, "value").setText(
+            f"{remaining // 60}:{remaining % 60:02d}" if progress >= .01 and s else "—")
         self._elapsed_lbl.findChild(QLabel, "value").setText(
             f"{s // 60}:{s % 60:02d}"
         )
