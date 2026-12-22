@@ -25,15 +25,6 @@ from strainx.ui.theme import C_ACCENT, C_BORDER, C_CARD, C_SURFACE, C_TEXT, C_TE
 
 from strainx import CPU_ONLY
 
-# Library presence is a filesystem-only UI check. The analysis worker performs
-# authoritative driver/device validation when CUDA execution is chosen.
-_HAS_GPU = False
-if not CPU_ONLY:
-    from strainx.core.cuda_native import native_cuda_library_present
-
-    _HAS_GPU = native_cuda_library_present()
-
-
 
 def _section_label(text: str) -> QLabel:
     lbl = QLabel(text)
@@ -515,31 +506,16 @@ class ParamsPage(QWidget):
         foot_lay.addStretch()
 
         # ── GPU Acceleration Toggle ───────────────────────────────────
-        self._gpu_chk = QPushButton("Use CUDA for NCC + IC-GN")
+        self._gpu_chk = QPushButton("CPU only")
         self._gpu_chk.setCheckable(True)
-        self._gpu_chk.toggled.connect(lambda *_: self._update_order_note())
         self._gpu_chk.setFixedHeight(32)
         self._gpu_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        if _HAS_GPU:
-            self._gpu_chk.setChecked(bool(getattr(self._wizard, "use_gpu", True)))
-            self._gpu_chk.setStyleSheet(
-                f"QPushButton:checked {{ background: {C_ACCENT}; color: #ffffff; border: none; border-radius:3px; padding: 0 12px; }}"
-                f"QPushButton:!checked {{ background: transparent; color: {C_TEXT2}; border: 1px solid {C_BORDER}; border-radius:3px; padding: 0 12px; }}"
-            )
-            self._gpu_chk.setToolTip(
-                "The native CUDA runtime is built. The NVIDIA device and "
-                "driver are checked when analysis starts.")
-        else:
-            self._gpu_chk.setChecked(False)
-            self._gpu_chk.setEnabled(False)
-            self._gpu_chk.setStyleSheet(
-                f"background: transparent; color: {C_BORDER}; border: 1px solid {C_BORDER}; border-radius:3px; padding: 0 12px;"
-            )
-            self._gpu_chk.setToolTip(
-                "Native CUDA library not built. Run scripts/build_cuda.py "
-                "from the repository root.")
-
+        self._gpu_chk.setToolTip(
+            "Auto selects compatible CUDA correlation or parallel CPU and "
+            "tests Metal for eligible strain fits on Apple silicon. Click to switch.")
+        self._gpu_chk.toggled.connect(lambda checked: self._gpu_chk.setText(
+            "Auto acceleration" if checked else "CPU only"))
+        self._gpu_chk.toggled.connect(lambda *_: self._update_order_note())
         foot_lay.addWidget(self._gpu_chk)
         self._gpu_chk.setVisible(not CPU_ONLY)
 
@@ -660,19 +636,9 @@ class ParamsPage(QWidget):
         self._sync_support(masks.support if reviewed else p.minimum_support)
         self._check_masks.setVisible(reviewed or p.dynamic_roi in ("None", None))
         self._check_masks.setEnabled(self._wizard.analysis.roi_mask is not None)
-        self._gpu_chk.setEnabled(_HAS_GPU)
-        if _HAS_GPU:
-            self._gpu_chk.setText("Use CUDA for NCC + IC-GN")
-            self._gpu_chk.setToolTip(
-                "CUDA runs NCC seed search and first-order affine IC-GN. "
-                + ("The strainX 2.3 CUDA solver uses both reviewed masks for boundary fits. Older strainX runtimes use CPU fallback."
-                   if reviewed else "The CPU coordinates the solve and processes results."))
-        if self._gpu_chk.isEnabled():
-            self._gpu_chk.blockSignals(True)
-            self._gpu_chk.setChecked(bool(getattr(
-                self._wizard.analysis, "prefer_gpu", True)))
-            self._gpu_chk.blockSignals(False)
-            self._wizard.use_gpu = self._gpu_chk.isChecked()
+        self._gpu_chk.setChecked(not CPU_ONLY and bool(
+            getattr(self._wizard.analysis, "prefer_gpu", True)))
+        self._wizard.use_gpu = self._gpu_chk.isChecked()
         self._update_order_note()
 
     def _on_precompute_temporal_toggled(self, checked: bool) -> None:
@@ -892,12 +858,8 @@ class ParamsPage(QWidget):
         if not second:
             return
         msgs = []
-        # The GPU wavefront solver has no 12-parameter path; it would silently
-        # keep running first order, so say so rather than let it look applied.
         if self._gpu_chk.isChecked():
-            msgs.append("<b style='color:#c2954f;'>GPU solver supports only "
-                        "1st order.</b> Select 1st order or turn off GPU "
-                        "acceleration before running.")
+            msgs.append("Second-order correlation will use the CPU.")
         msgs.append("2nd order lowers systematic error where strain curves "
                     "inside a subset, but roughly doubles random error on a "
                     "weak pattern. Measure before choosing it.")
@@ -1013,23 +975,8 @@ class ParamsPage(QWidget):
         # Commit every visible control even if it was edited by keyboard and has
         # not yet emitted editingFinished.
         self._on_param_changed()
-        if hasattr(self, '_gpu_chk'):
-            self._wizard.use_gpu = self._gpu_chk.isChecked()
-        else:
-            self._wizard.use_gpu = False
-
-        if (self._wizard.use_gpu and
-                int(getattr(self._wizard.analysis.params,
-                            "shape_order", 1)) != 1):
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self, "Unsupported CUDA shape function",
-                "Native CUDA currently supports first-order affine DIC only. "
-                "Select 1st order, or turn off GPU acceleration to run the "
-                "second-order CPU solver.")
-            return
-
-        if self._gpu_chk.isEnabled():
+        self._wizard.use_gpu = self._gpu_chk.isChecked()
+        if not CPU_ONLY:
             self._wizard.analysis.prefer_gpu = self._wizard.use_gpu
         self._wizard.analysis.save_settings()
         if getattr(self._wizard, "analysis_mode", None) == "parametric":

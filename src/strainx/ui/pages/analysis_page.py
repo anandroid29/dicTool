@@ -235,6 +235,10 @@ class AnalysisPage(QWidget):
             if getattr(self._wizard, "analysis_mode", None) == "parametric":
                 self._run_parametric_analysis(analysis, use_gpu)
                 return
+            if use_gpu:
+                from strainx.core.cuda_native import native_cuda_available
+                use_gpu = (getattr(analysis.params, "shape_order", 1) == 1
+                           and native_cuda_available())
             analysis.run(
                 progress_cb=lambda f, m: self._progress_queue.put(
                     (float(f), float(f), str(m))),
@@ -275,7 +279,7 @@ class AnalysisPage(QWidget):
 
         command.extend([
             "--source", str(source), "--output", str(output),
-            "--backend", "gpu" if use_gpu else "cpu",
+            "--backend", "auto" if use_gpu else "cpu",
             "--radii", encode(ranges["subset_radius"]),
             "--spacings", encode(ranges["subset_spacing"]),
             "--strain-windows", encode(ranges["strain_window"]),

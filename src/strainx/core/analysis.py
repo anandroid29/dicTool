@@ -988,7 +988,8 @@ class DICAnalysis:
         fitted = compute_velocity_strains(
             u, v, np.asarray(valid, dtype=bool),
             self.params.effective_strain_window(),
-            self.params.subset_spacing, edge_offset=self.params.edge_offset)
+            self.params.subset_spacing, edge_offset=self.params.edge_offset,
+            gradients_only=True, allow_metal=self.prefer_gpu)
         return {
             "du_dx": _result_f32(fitted["dVx_dx"]),
             "du_dy": _result_f32(fitted["dVx_dy"]),
@@ -1322,7 +1323,8 @@ class DICAnalysis:
                 rates = compute_velocity_strains(
                     res.Vx, res.Vy, valid,
                     self.params.effective_strain_window(),
-                    self.params.subset_spacing, edge_offset=self.params.edge_offset)
+                    self.params.subset_spacing, edge_offset=self.params.edge_offset,
+                    allow_metal=self.prefer_gpu)
 
             # Exx_rate and Eyy_rate are exactly the corresponding diagonal
             # velocity gradients, so share those arrays too.
@@ -1784,7 +1786,8 @@ class DICAnalysis:
             fitted = compute_velocity_strains(
                 np.asarray(result.u), np.asarray(result.v), valid,
                 strain_window, self.params.subset_spacing, use_gpu=use_gpu,
-                edge_offset=self.params.edge_offset)
+                edge_offset=self.params.edge_offset,
+                gradients_only=True, allow_metal=self.prefer_gpu)
             names = ("dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy")
             dense = [np.asarray(fitted[name]) for name in names]
             complete = np.logical_and.reduce(
@@ -2099,7 +2102,8 @@ class DICAnalysis:
             from .strain import compute_velocity_strains
             rates = compute_velocity_strains(
                 Vx, Vy, ok, pair_window, spacing, use_gpu=use_gpu,
-                edge_offset=self.params.edge_offset)
+                edge_offset=self.params.edge_offset,
+                allow_metal=self.prefer_gpu)
             dVx_dx = rates["dVx_dx"]
             dVx_dy = rates["dVx_dy"]
             dVy_dx = rates["dVy_dx"]

@@ -2296,6 +2296,9 @@ class ResultsPage(QWidget):
             return "multithreaded CPU (GPU disabled)"
         if getattr(self._wizard.analysis, "last_backend", "cpu") == "gpu":
             return "multithreaded CPU (native CUDA unavailable)"
+        from strainx.core.mac_backend import ENABLED
+        if ENABLED:
+            return "Auto · parallel CPU with Metal calibration for eligible fits"
         return "multithreaded CPU (source analysis was CPU)"
 
     def _pair_worker_limit(self) -> int:

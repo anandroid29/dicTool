@@ -394,6 +394,8 @@ def main(*, cpu_only: bool = False) -> int:
         parser = argparse.ArgumentParser()
         parser.error("Temporal spans cannot exceed the source frame count.")
 
+    if cpu_only or args.backend == "cpu":
+        os.environ["CUTCORR_CPU_ONLY"] = "1"
     if cpu_only or int(attrs.get("shape_order", 1)) != 1:
         backend = "cpu"
     elif args.backend == "auto":

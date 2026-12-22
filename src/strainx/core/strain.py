@@ -51,7 +51,7 @@ def connected_support_labels(valid: np.ndarray, grid_spacing: int = 1):
     return label(support, structure=np.ones((3, 3), dtype=np.uint8))
 
 
-def _refine_boundary(gradients, u, v, valid, radius, step, offset, pixel_scale=1):
+def _refine_boundary(gradients, u, v, valid, radius, step, offset, pixel_scale=1, allow_metal=True):
     """Narrow a truncated fit at the outermost measured centres.
 
     On a sparse lattice step is one cell and pixel_scale converts derivatives
@@ -66,7 +66,7 @@ def _refine_boundary(gradients, u, v, valid, radius, step, offset, pixel_scale=1
              padded[y + step, x] & padded[y + step, x + 2*step])
     if not edge.any():
         return
-    small = compute_velocity_strains(u, v, valid, radius - shift * step, step)
+    small = compute_velocity_strains(u, v, valid, radius - shift * step, step, allow_metal=allow_metal)
     y, x = y[edge], x[edge]
     supported = np.isfinite(small["Eeff_rate"][y, x])
     y, x = y[supported], x[supported]
@@ -264,6 +264,7 @@ def iter_velocity_strains_multi_window(
             "Eeff_rate": von_mises_equivalent(
                 Exx_rate, Eyy_rate, Exy_rate),
         }
+        cached.clear()  # Sorted windows can only repeat the last lattice radius.
         cached[lattice_radius] = result
         yield radius, result
 
@@ -275,6 +276,7 @@ def compute_velocity_strains(
     grid_spacing: int = 1,
     use_gpu: bool = False,
     edge_offset: int = 0,
+    *, gradients_only: bool = False, allow_metal: bool = True,
 ) -> dict[str, np.ndarray]:
     """Fit velocity gradients using finite points from one material region.
 
@@ -282,11 +284,6 @@ def compute_velocity_strains(
     from a disconnected component on the other side of a cut or dropout.
     """
     r = int(strain_window)
-
-    # 1D Separable Kernels
-    k_ones  = np.ones(2 * r + 1, dtype=np.float64)
-    k_ramp  = np.arange(-r, r + 1, dtype=np.float64)
-    k_ramp2 = k_ramp ** 2
 
     valid_full = (np.asarray(valid_mask, dtype=bool) &
                   np.isfinite(Vx) & np.isfinite(Vy))
@@ -302,94 +299,44 @@ def compute_velocity_strains(
         names = ("Exx_rate", "Exy_rate", "Gxy_rate", "Eyy_rate", "Eeff_rate",
                  "dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy")
         return {name: np.full(full_shape, np.nan, dtype=np.float64)
-                for name in names}
-    grow = max(0, int(grid_spacing) // 2)
-    pad = r + grow + 1
-    y0, y1 = max(0, int(yy.min()) - pad), min(full_shape[0], int(yy.max()) + pad + 1)
-    x0, x1 = max(0, int(xx.min()) - pad), min(full_shape[1], int(xx.max()) + pad + 1)
-    crop = np.s_[y0:y1, x0:x1]
-    Vx = np.asarray(Vx)[crop]
-    Vy = np.asarray(Vy)[crop]
+                for name in (names[-4:] if gradients_only else names)}
+    step = max(1, int(grid_spacing))
+    y0, y1 = int(yy.min()), int(yy.max()) + 1
+    x0, x1 = int(xx.min()), int(xx.max()) + 1
+    lattice = np.s_[y0:y1:step, x0:x1:step]
+    scale = 1
+    if (step > 1 and not use_gpu
+            and np.count_nonzero(valid_full[lattice]) == yy.size):
+        # All valid centres share a grid. Remove only empty interstitial pixels.
+        crop = lattice
+        scale, step, r = step, 1, r // step
+    else:
+        pad = r + step // 2 + 1
+        crop = np.s_[max(0, y0-pad):min(full_shape[0], y1+pad),
+                     max(0, x0-pad):min(full_shape[1], x1+pad)]
+    Vx, Vy = np.asarray(Vx)[crop], np.asarray(Vy)[crop]
     valid = valid_full[crop]
+    labels, count = connected_support_labels(valid, step)
 
-    gpu_enabled = bool(use_gpu)
-    native_plane_fit = None
-    if gpu_enabled:
-        try:
-            from .cuda_native import native_cuda_available, native_plane_fit as _native_plane_fit
-            gpu_enabled = native_cuda_available()
-            native_plane_fit = _native_plane_fit if gpu_enabled else None
-        except Exception:
-            gpu_enabled = False
+    def cpu():
+        return _fit_planes(Vx, Vy, valid, labels, count, r, use_gpu)
 
-    def sep_corr(arr: np.ndarray, ky: np.ndarray, kx: np.ndarray) -> np.ndarray:
-        """Apply the unchanged separable SciPy CPU fallback."""
-        temp = correlate1d(arr, ky, axis=0, mode='constant', cval=0.0)
-        return correlate1d(temp, kx, axis=1, mode='constant', cval=0.0)
-
-    gradients = [np.full(Vx.shape, np.nan, dtype=np.float64) for _ in range(4)]
-    labels, n_components = connected_support_labels(valid, grid_spacing)
-
-    # Usually one or two components. Each pass remains separable O(N), while
-    # the component restriction prevents a least-squares plane crossing a cut.
-    for component_id in range(1, n_components + 1):
-        
-        component = valid & (labels == component_id)
-        if np.count_nonzero(component) < 6:
-            continue
-        if gpu_enabled and native_plane_fit is not None:
-            try:
-                fitted = native_plane_fit(Vx, Vy, component, r)
-                for output, values in zip(gradients, fitted):
-                    keep = component & np.isfinite(values)
-                    output[keep] = values[keep]
-                continue
-            except Exception as exc:
-                print(f"[Pair strain] Native CUDA plane fit unavailable ({exc}); using CPU.")
-                gpu_enabled = False
-        cnt = component.astype(np.float64)
-        u_z = np.where(component, Vx, 0.0).astype(np.float64, copy=False)
-        v_z = np.where(component, Vy, 0.0).astype(np.float64, copy=False)
-
-        N      = sep_corr(cnt, k_ones, k_ones)
-        sum_x  = sep_corr(cnt, k_ones, k_ramp)
-        sum_y  = sep_corr(cnt, k_ramp, k_ones)
-        sum_x2 = sep_corr(cnt, k_ones, k_ramp2)
-        sum_y2 = sep_corr(cnt, k_ramp2, k_ones)
-        sum_xy = sep_corr(cnt, k_ramp, k_ramp)
-
-        sum_u  = sep_corr(u_z, k_ones, k_ones)
-        sum_v  = sep_corr(v_z, k_ones, k_ones)
-        sum_ux = sep_corr(u_z, k_ones, k_ramp)
-        sum_uy = sep_corr(u_z, k_ramp, k_ones)
-        sum_vx = sep_corr(v_z, k_ones, k_ramp)
-        sum_vy = sep_corr(v_z, k_ramp, k_ones)
-
-        safe_N = np.maximum(N, 1.0)
-        Sxx = sum_x2 - sum_x**2 / safe_N
-        Syy = sum_y2 - sum_y**2 / safe_N
-        Sxy = sum_xy - sum_x * sum_y / safe_N
-        Sux = sum_ux - sum_u * sum_x / safe_N
-        Suy = sum_uy - sum_u * sum_y / safe_N
-        Svx = sum_vx - sum_v * sum_x / safe_N
-        Svy = sum_vy - sum_v * sum_y / safe_N
-
-        with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
-            det = Sxx * Syy - Sxy**2
-            enough = component & (N >= 6) & np.isfinite(det) & (det > 1e-12)
-            safe_d = np.where(enough, det, 1.0)
-            fitted = (
-                (Sux * Syy - Suy * Sxy) / safe_d,
-                (Suy * Sxx - Sux * Sxy) / safe_d,
-                (Svx * Syy - Svy * Sxy) / safe_d,
-                (Svy * Sxx - Svx * Sxy) / safe_d,
-            )
-        for output, values in zip(gradients, fitted):
-            keep = enough & np.isfinite(values)
-            output[keep] = values[keep]
-
-    _offset_windows(gradients, valid, labels, r, max(1, grid_spacing), edge_offset)
-    _refine_boundary(gradients, Vx, Vy, valid, r, max(1, grid_spacing), edge_offset)
+    if allow_metal and not use_gpu and step == 1:
+        from .mac_backend import fit_lattice
+        gradients = fit_lattice(Vx, Vy, labels, r, cpu)
+    else:
+        gradients = cpu()
+    if scale != 1:
+        for field in gradients:
+            field /= scale
+    _offset_windows(gradients, valid, labels, r, step, edge_offset // scale)
+    _refine_boundary(gradients, Vx, Vy, valid, r, step, edge_offset, scale, allow_metal)
+    if gradients_only:
+        output = {}
+        for key, values in zip(("dVx_dx", "dVx_dy", "dVy_dx", "dVy_dy"), gradients):
+            output[key] = np.full(full_shape, np.nan)
+            output[key][crop] = values
+        return output
     dVx_dx, dVx_dy, dVy_dx, dVy_dy = gradients
 
     # Rate of Deformation Tensor D = 0.5 * (L + L^T)
@@ -419,3 +366,86 @@ def compute_velocity_strains(
             by_id[id(values)] = shared
         expanded[name] = shared
     return expanded
+
+
+def _fit_planes(Vx, Vy, valid, labels, n_components, r, use_gpu):
+    # 1D Separable Kernels
+    k_ones  = np.ones(2 * r + 1, dtype=np.float64)
+    k_ramp  = np.arange(-r, r + 1, dtype=np.float64)
+    k_ramp2 = k_ramp ** 2
+
+    gpu_enabled = bool(use_gpu)
+    native_plane_fit = None
+    if gpu_enabled:
+        try:
+            from .cuda_native import native_cuda_available, native_plane_fit as _native_plane_fit
+            gpu_enabled = native_cuda_available()
+            native_plane_fit = _native_plane_fit if gpu_enabled else None
+        except Exception:
+            gpu_enabled = False
+
+    def moments(field, geometry=False):
+        # Share vertical passes between moments with the same y kernel.
+        def horizontal(a, kernel):
+            return correlate1d(a, kernel, axis=1, mode="constant")
+
+        base = correlate1d(field, k_ones, axis=0, mode="constant")
+        ramp = correlate1d(field, k_ramp, axis=0, mode="constant")
+        first = (horizontal(base, k_ones), horizontal(base, k_ramp),
+                 horizontal(ramp, k_ones))
+        if not geometry:
+            return first
+        squared = correlate1d(field, k_ramp2, axis=0, mode="constant")
+        return first + (horizontal(base, k_ramp2), horizontal(squared, k_ones),
+                        horizontal(ramp, k_ramp))
+
+    gradients = [np.full(Vx.shape, np.nan, dtype=np.float64) for _ in range(4)]
+
+    # Usually one or two components. Each pass remains separable O(N), while
+    # the component restriction prevents a least-squares plane crossing a cut.
+    for component_id in range(1, n_components + 1):
+        component = valid & (labels == component_id)
+        if np.count_nonzero(component) < 6:
+            continue
+        if gpu_enabled and native_plane_fit is not None:
+            try:
+                fitted = native_plane_fit(Vx, Vy, component, r)
+                for output, values in zip(gradients, fitted):
+                    keep = component & np.isfinite(values)
+                    output[keep] = values[keep]
+                continue
+            except Exception as exc:
+                print(f"[Pair strain] Native CUDA plane fit unavailable ({exc}); using CPU.")
+                gpu_enabled = False
+        cnt = component.astype(np.float64)
+        u_z = np.where(component, Vx, 0.0).astype(np.float64, copy=False)
+        v_z = np.where(component, Vy, 0.0).astype(np.float64, copy=False)
+
+        N, sum_x, sum_y, sum_x2, sum_y2, sum_xy = moments(cnt, geometry=True)
+        sum_u, sum_ux, sum_uy = moments(u_z)
+        sum_v, sum_vx, sum_vy = moments(v_z)
+
+        safe_N = np.maximum(N, 1.0)
+        Sxx = sum_x2 - sum_x**2 / safe_N
+        Syy = sum_y2 - sum_y**2 / safe_N
+        Sxy = sum_xy - sum_x * sum_y / safe_N
+        Sux = sum_ux - sum_u * sum_x / safe_N
+        Suy = sum_uy - sum_u * sum_y / safe_N
+        Svx = sum_vx - sum_v * sum_x / safe_N
+        Svy = sum_vy - sum_v * sum_y / safe_N
+
+        with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+            det = Sxx * Syy - Sxy**2
+            enough = component & (N >= 6) & np.isfinite(det) & (det > 1e-12)
+            safe_d = np.where(enough, det, 1.0)
+            fitted = (
+                (Sux * Syy - Suy * Sxy) / safe_d,
+                (Suy * Sxx - Sux * Sxy) / safe_d,
+                (Svx * Syy - Svy * Sxy) / safe_d,
+                (Svy * Sxx - Svx * Sxy) / safe_d,
+            )
+        for output, values in zip(gradients, fitted):
+            keep = enough & np.isfinite(values)
+            output[keep] = values[keep]
+
+    return gradients
