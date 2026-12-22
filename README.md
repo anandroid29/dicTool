@@ -589,3 +589,12 @@ strainX/
   Framework. *International Journal of Computer Vision*, 56(3), 221–255.
 - Sutton, M. A., Orteu, J. J., & Schreier, H. W. (2009). *Image Correlation for
   Shape, Motion and Deformation Measurements*. Springer.
+
+### Launching from a protected macOS folder
+
+If Terminal opens the source launcher but Python cannot read the adjacent source
+files, double-click `CutCorr-Standalone.command` in Finder. It contains a snapshot
+of the application code and uses the existing `~/cut_corr/bin/python` environment.
+It extracts the code into a private temporary directory and removes that copy on
+exit. Save your results in a permanent folder. To refresh the snapshot after
+committing changes, run `python3 scripts/build_mac_launcher.py` in the repository.
