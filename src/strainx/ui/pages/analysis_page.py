@@ -338,6 +338,9 @@ class AnalysisPage(QWidget):
                     if line.startswith("TEMPORAL ") else
                     0.8 * phase_fraction if precompute_phase else
                     phase_fraction)
+                if getattr(analysis, "unloaded_pairs", ()):
+                    process_fraction = (0.95 + 0.05 * phase_fraction
+                                        if line.startswith("NOISE ") else 0.95 * process_fraction)
                 last_case_fraction = case_fraction
             else:
                 case_fraction = last_case_fraction

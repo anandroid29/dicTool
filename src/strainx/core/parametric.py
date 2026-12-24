@@ -83,14 +83,15 @@ class _AccumulatedWindow:
         self.encountered = np.zeros(shape, dtype=bool)
 
     def _deposit(self) -> None:
-        snapshot = self.tracker.snapshot()
-        new = self.roi & ~self.encountered
+        x, y, snapshot = self.tracker.sparse_snapshot()
+        if not x.size:
+            return
+        new = self.roi[y, x] & ~self.encountered[y, x]
         for name in self.names:
             new &= np.isfinite(snapshot[name])
-        if not new.any():
-            return
-        self.effective[new] = snapshot["Eeff_inf"][new]
-        self.encountered[new] = True
+        cells = y[new], x[new]
+        self.effective[cells] = snapshot["Eeff_inf"][new]
+        self.encountered[cells] = True
 
     def advance(self, frame: int, valid: np.ndarray, u: np.ndarray,
                 v: np.ndarray, gradients: dict[str, np.ndarray]
@@ -101,8 +102,8 @@ class _AccumulatedWindow:
             self.tracker.seed()
             self._deposit()
         else:
-            self.tracker.seed(valid)
-            self._deposit()
+            if self.tracker.seed(valid):
+                self._deposit()
             self.tracker.advance(
                 u, v, gradients["dVx_dx"], gradients["dVx_dy"],
                 gradients["dVy_dx"], gradients["dVy_dy"])
@@ -258,6 +259,8 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
     fixed_roi = analysis.reference_analysis_mask()
     p = analysis.params
     with h5py.File(target, "w") as handle:
+        if getattr(analysis, "unloaded_pairs", ()):
+            handle.attrs["unloaded_pairs"] = analysis.unloaded_pairs
         handle.attrs.update({
             "reference_image": str(analysis.ref_path),
             "strain_start_frame": int(getattr(analysis, "strain_start_frame", 0)),
@@ -342,6 +345,7 @@ class ParametricSweep:
                  calibration: Calibration | None = None):
         if not cases:
             raise ValueError("The parametric sweep contains no completed cases.")
+        self.unloaded_pairs = ()
         self.cases = cases
         self.manifest_path = manifest_path
         self.calibration = calibration or Calibration()
@@ -504,6 +508,8 @@ class ParametricSweep:
         sweep = cls(cases, manifest_path=manifest_path,
                     reference_image=reference, strain_windows=windows,
                     temporal_spans=temporal_spans, calibration=calibration)
+        if manifest_path:
+            sweep.unloaded_pairs = tuple(map(int, payload.get("source", {}).get("unloaded_pairs", ())))
         try:
             override = json.loads(sweep.display_calibration_path.read_text(
                 encoding="utf-8"))

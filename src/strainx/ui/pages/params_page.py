@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSpinBox, QDoubleSpinBox,
     QFrame, QGridLayout, QSizePolicy, QCheckBox, QComboBox, QScrollArea,
-    QStackedWidget,
+    QStackedWidget, QLineEdit,
 )
 
 from strainx.ui.components import FooterButton
@@ -208,6 +208,15 @@ class ParamsPage(QWidget):
         right_lay.setSpacing(12)
 
         # -- Subset --
+        right_lay.addWidget(_section_label("Noise floor · unloaded pairs"))
+        self._baseline = QLineEdit()
+        self._baseline.setPlaceholderText("Optional   e.g. 1-5, 9, 12-15")
+        self._baseline.setAccessibleName("Unloaded pairs")
+        right_lay.addWidget(self._baseline)
+        self._baseline_note = QLabel()
+        self._baseline_note.setWordWrap(True)
+        self._baseline_note.setStyleSheet(f"color:{C_TEXT2};font-size:11px;")
+        right_lay.addWidget(self._baseline_note)
         right_lay.addWidget(_section_label("Subset"))
 
         def spin(lo, hi, val, step=1):
@@ -549,6 +558,12 @@ class ParamsPage(QWidget):
         review.deleteLater()
 
     def on_enter(self) -> None:
+        from strainx.core.noise_floor import pair_label
+        analysis = self._wizard.analysis
+        self._baseline.setText(pair_label(getattr(analysis, "unloaded_pairs", ())))
+        self._baseline_note.setText(
+            f"Pairs 1–{len(analysis.def_paths)}. Pair 1 links the reference to the next frame. "
+            "Choose stationary intervals for automatic P95 maps. Each span needs a full unloaded interval.")
         parametric = getattr(self._wizard, "analysis_mode", None) == "parametric"
         for field in (self._field_radius, self._field_spacing,
                       self._field_strain, self._field_temporal):
@@ -971,6 +986,17 @@ class ParamsPage(QWidget):
                 "Draw the strain-origin line inside the ROI. Material "
                 "crossing it starts at zero accumulated strain.")
             self._wizard.go_roi()
+            return
+        from strainx.core.noise_floor import parse_pairs
+        spans = (self._range_temporal.expanded()
+                 if getattr(self._wizard, "analysis_mode", None) == "parametric" else (1,))
+        try:
+            self._wizard.analysis.unloaded_pairs = parse_pairs(
+                self._baseline.text(), len(self._wizard.analysis.def_paths), spans)
+        except ValueError as exc:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Unloaded pairs", str(exc))
+            self._baseline.setFocus()
             return
         # Commit every visible control even if it was edited by keyboard and has
         # not yet emitted editingFinished.

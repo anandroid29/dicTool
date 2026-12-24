@@ -338,6 +338,7 @@ class DICAnalysis:
         # Spatial calibration. Uncalibrated by default: the solver is pixel-native
         # and stays that way -- this only affects how results are presented.
         self.calibration: Calibration = Calibration()
+        self.unloaded_pairs = ()
         self.prefer_gpu: bool = True
         self.last_backend: str = "unknown"
         self._cancel: list = [False]
@@ -575,6 +576,7 @@ class DICAnalysis:
         # later pages display a plausible mixture of two sessions.
         self._release_loaded_hdf5()
         self.results.clear()
+        self.unloaded_pairs = ()
         self.ref_path = path
         self._ref_image = _load_image(path)
         self._preview_frame_index = None
@@ -601,6 +603,7 @@ class DICAnalysis:
     def clear_deformed(self) -> None:
         self._release_loaded_hdf5()
         self.approved_masks = None
+        self.unloaded_pairs = ()
         self.def_paths.clear()
         self._preview_frame_index = None
         self._preview_frame_image = None
@@ -2530,6 +2533,8 @@ class DICAnalysis:
         )
         with h5py.File(path, "w") as f:
             # 1. Save Global Attributes
+            if self.unloaded_pairs:
+                f.attrs["unloaded_pairs"] = self.unloaded_pairs
             f.attrs.update(dict(
                 result_schema=5,
                 storage_layout="compact_finite_subset_points",
@@ -2692,6 +2697,7 @@ class DICAnalysis:
         self._release_loaded_hdf5()
         self.results.clear()
         self.approved_masks = None
+        self.unloaded_pairs = ()
         self.def_paths.clear()
         self.temporal_results = None
         self.temporal_pairs = []
@@ -2736,6 +2742,7 @@ class DICAnalysis:
                                ("mask_subsets_to_roi", bool)):
                 if name in f.attrs:
                     setattr(self.params, name, cast(f.attrs[name]))
+            self.unloaded_pairs = tuple(map(int, f.attrs.get("unloaded_pairs", ())))
             self.fps = float(f.attrs.get("fps", 1.0))
             self.strain_start_frame = int(np.clip(
                 int(f.attrs.get("strain_start_frame", 0)), 0, len(frame_keys)))

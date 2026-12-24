@@ -271,15 +271,24 @@ class StrainPathTracker:
 
     def snapshot(self) -> dict[str, np.ndarray]:
         """Remesh live material state to the current regular subset grid."""
+        cx, cy, values = self.sparse_snapshot()
         out = {name: np.full(self.shape, np.nan, dtype=np.float32)
                for name in _STATE_NAMES if name != "Eeff_gl"}
         out["Eeff_gl"] = out["Eeff_inf"]
+        for name, vals in values.items():
+            finite = np.isfinite(vals)
+            out[name][cy[finite], cx[finite]] = vals[finite]
+        return out
+
+    def sparse_snapshot(self):
+        """Return remeshed coordinates and states without sensor-sized buffers."""
+        empty = np.empty(0, dtype=np.intp)
         if not self.count:
-            return out
+            return empty, empty, {}
         ix, iy, inside = self._particle_grid_cells()
         rows = np.where(inside)[0]
         if not rows.size:
-            return out
+            return empty, empty, {}
 
         # Work only with particles that can be remeshed. A live point may still
         # be inside the image while sitting in the subset-radius margin; mixing
@@ -320,12 +329,5 @@ class StrainPathTracker:
         finite_xy = ((cx >= 0) & (cx < self.shape[1]) &
                      (cy >= 0) & (cy < self.shape[0]))
         cx, cy, chosen = cx[finite_xy], cy[finite_xy], chosen[finite_xy]
-        for name, state in values.items():
-            vals = state[chosen]
-            finite = np.isfinite(vals)
-            out[name][cy[finite], cx[finite]] = vals[finite]
-        # Both formulations use the same requested accumulated equivalent-rate
-        # path integral. Share storage instead of retaining a duplicate full
-        # image for every frame.
-        out["Eeff_gl"] = out["Eeff_inf"]
-        return out
+        return cx, cy, {key: state[chosen] for key, state in values.items()}
+

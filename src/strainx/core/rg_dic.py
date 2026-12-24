@@ -3,6 +3,7 @@ rg_dic.py — Parallel domain-decomposed RG-DIC matching Ncorr's multithreaded s
 """
 from __future__ import annotations
 import heapq, os
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -187,13 +188,25 @@ class ReviewedCudaSequence:
         return DICResult(*fields, valid, gx, gy)
 
 
+@lru_cache(maxsize=2)
+def _nearest_material(shape, packed):
+    # Key by the actual mask bits. In-place edits and moving edges invalidate it.
+    from scipy.ndimage import distance_transform_edt
+    outside = np.unpackbits(np.frombuffer(packed, np.uint8),
+                            count=shape[0]*shape[1]).reshape(shape) == 0
+    return tuple(distance_transform_edt(outside, return_distances=False, return_indices=True))
+
+
 def _extend_material(image, mask):
-    """Keep excluded intensities out of spline coefficients and gradients."""
+    """Reuse only geometry, always sampling intensities from the current frame."""
     if mask.all():
         return image
-    from scipy.ndimage import distance_transform_edt
-    nearest = distance_transform_edt(~mask, return_distances=False, return_indices=True)
-    return image[tuple(nearest)]
+    if mask.size <= 2_100_000:
+        nearest = _nearest_material(mask.shape, np.packbits(mask).tobytes())
+    else:
+        from scipy.ndimage import distance_transform_edt
+        nearest = tuple(distance_transform_edt(~mask, return_distances=False, return_indices=True))
+    return image[nearest]
 
 
 def _cuda_interior(ref, cur, source, destination, params, gx, gy, seed_xy, guess, progress_cb):
