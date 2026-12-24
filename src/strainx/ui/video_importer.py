@@ -234,8 +234,17 @@ class VideoImporterDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
+        from PyQt6.QtWidgets import QScrollArea, QWidget
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        form = QWidget()
+        scroll.setWidget(form)
+        outer.addWidget(scroll)
+        self.resize(620, 670)
+        root = QVBoxLayout(form)
+        root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(12)
 
         # ── Title ──────────────────────────────────────────────────────
@@ -246,7 +255,7 @@ class VideoImporterDialog(QDialog):
         sub = QLabel("Extract frames from a video file for use as DIC images.")
         sub.setStyleSheet(_LABEL_DIM)
         sub.setWordWrap(True)
-        root.addWidget(sub)
+        sub.hide()
 
         root.addWidget(self._separator())
 
@@ -436,8 +445,8 @@ class VideoImporterDialog(QDialog):
         self._out_edit = QLineEdit()
         self._out_edit.setPlaceholderText("Auto: temporary folder beside the video")
         out_row.addWidget(self._out_edit, 1)
-        btn_out = QPushButton("…")
-        btn_out.setFixedWidth(28)
+        btn_out = QPushButton("Browse")
+        btn_out.setMinimumWidth(74)
         btn_out.setStyleSheet(_BTN)
         btn_out.clicked.connect(self._browse_out)
         out_row.addWidget(btn_out)
@@ -478,7 +487,7 @@ class VideoImporterDialog(QDialog):
         self._extract_btn.clicked.connect(self._start_extraction)
         btn_row.addWidget(self._extract_btn)
 
-        root.addLayout(btn_row)
+        outer.addLayout(btn_row)
 
     def _separator(self) -> QFrame:
         line = QFrame()
@@ -522,7 +531,7 @@ class VideoImporterDialog(QDialog):
         self._file_edit.setText(os.path.basename(path))
         duration = total / fps if fps else 0
         self._info_lbl.setText(
-            f"{w}×{h} px  •  {total} frames  •  {fps:.2f} fps (playback)  •  "
+            f"{w}×{h} px    {total} frames    {fps:.2f} fps (playback)    "
             f"{duration:.1f} s"
         )
 
@@ -614,7 +623,7 @@ class VideoImporterDialog(QDialog):
         if eff <= 0:
             note.setText("")
             return
-        txt = f"Δt = {1000.0 / eff:.4g} ms between extracted frames  ·  sampled at {eff:,.2f} Hz"
+        txt = f"Δt = {1000.0 / eff:.4g} ms between extracted frames    sampled at {eff:,.2f} Hz"
         container = self._fps
         # Only worth flagging once a video is loaded and the two disagree.
         if self._video_path and container > 0:

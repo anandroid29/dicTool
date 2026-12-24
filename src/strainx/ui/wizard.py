@@ -32,7 +32,7 @@ class Wizard(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("strainX  ·  Digital Image Correlation")
+        self.setWindowTitle("CutCorr")
         self.setMinimumSize(1200, 720)
         self.resize(1440, 900)
 
@@ -146,7 +146,7 @@ class Wizard(QMainWindow):
             self._step_bar.setVisible(False)
         else:
             self._step_bar.setVisible(True)
-            self._step_bar.set_step(max(0, idx - 1))
+            self._step_bar.set_step(min(len(_STEPS) - 1, max(0, idx - 1)))
 
         # Populate the incoming page before control returns to Qt's event loop.
         # The old 50 ms timer let the newly selected page paint once with stale

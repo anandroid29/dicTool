@@ -68,7 +68,9 @@ class ROIPage(QWidget):
         top_lay.setContentsMargins(20, 0, 20, 0)
         top_lay.setSpacing(16)
 
-        back = QPushButton("← Back")
+        from PyQt6.QtWidgets import QStyle
+        back = QPushButton("Back")
+        back.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
         back.setFixedWidth(90)
         back.clicked.connect(self._wizard.go_welcome)
         top_lay.addWidget(back)
@@ -175,9 +177,9 @@ class ROIPage(QWidget):
         tb_lay.addWidget(seed_lbl)
 
         self._seed_btn = _tool_btn("⦿", "Place seed point for RG-DIC propagation")
-        self._seed_btn.clicked.connect(
-            lambda: self._canvas.set_roi_tool(ROITool.NONE)  # canvas handles seed on click
-        )
+        self._tool_group.addButton(self._seed_btn)
+        self._seed_btn.setToolTip("Click inside the ROI to place or move the seed.")
+        self._seed_btn.clicked.connect(lambda: self._on_tool_selected(ROITool.SEED))
         tb_lay.addWidget(self._seed_btn)
 
         tb_lay.addSpacing(12)

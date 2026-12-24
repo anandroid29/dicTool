@@ -299,10 +299,10 @@ class ImageSequenceImporterDialog(QDialog):
         if self._image_files:
             size = QImageReader(self._image_files[0]).size()
             if size.isValid():
-                dimensions = f"  ·  {size.width()}×{size.height()} px"
+                dimensions = f"    {size.width()}×{size.height()} px"
         self._source_info.setText(
-            f"{os.path.basename(os.path.normpath(self._folder))}  ·  "
-            f"{count:,} image{'s' if count != 1 else ''}{dimensions}  ·  "
+            f"{os.path.basename(os.path.normpath(self._folder))}    "
+            f"{count:,} image{'s' if count != 1 else ''}{dimensions}    "
             "natural filename order")
         self.start_spin.setRange(0, max(0, count - 2))
         self.end_spin.setRange(1 if count > 1 else 0, max(0, count - 1))
@@ -374,7 +374,7 @@ class ImageSequenceImporterDialog(QDialog):
             eff = self.effective_fps()
             duration = (len(indices) - 1) / eff if valid and eff > 0 else 0.0
             self._timing_summary.setText(
-                f"Effective rate: {eff:,.3g} Hz  ·  Δt: {1.0 / eff:.5g} s  ·  "
+                f"Effective rate: {eff:,.3g} Hz    Δt: {1.0 / eff:.5g} s    "
                 f"selected duration: {duration:.5g} s")
         finally:
             self._updating_selection = False
@@ -414,8 +414,8 @@ class ImageSequenceImporterDialog(QDialog):
         self._preview.show_pixmap(self._thumbnail(path))
         role = "REFERENCE" if position == 0 else f"DEFORMED {position}"
         self._preview_info.setText(
-            f"{role}  ·  selected {position + 1}/{len(self._selected_indices)}  ·  "
-            f"source position {source_index}  ·  {os.path.basename(path)}")
+            f"{role}    selected {position + 1}/{len(self._selected_indices)}    "
+            f"source position {source_index}    {os.path.basename(path)}")
 
     def _toggle_playback(self, playing: bool) -> None:
         if playing and len(self._selected_indices) >= 2:

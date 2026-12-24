@@ -3,6 +3,7 @@ rg_dic.py — Parallel domain-decomposed RG-DIC matching Ncorr's multithreaded s
 """
 from __future__ import annotations
 import heapq, os
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -83,6 +84,7 @@ class DICParams:
     # higher noise sensitivity -- it needs a well-textured, reasonably large
     # subset to be worth using.
     shape_order: int = 1
+    edge_offset: int = 0
 
     # strain_window is a half-width in PIXELS, but the least-squares plane fit
     # behind every strain field only ever sees correlation GRID points, which
@@ -186,13 +188,25 @@ class ReviewedCudaSequence:
         return DICResult(*fields, valid, gx, gy)
 
 
+@lru_cache(maxsize=2)
+def _nearest_material(shape, packed):
+    # Key by the actual mask bits. In-place edits and moving edges invalidate it.
+    from scipy.ndimage import distance_transform_edt
+    outside = np.unpackbits(np.frombuffer(packed, np.uint8),
+                            count=shape[0]*shape[1]).reshape(shape) == 0
+    return tuple(distance_transform_edt(outside, return_distances=False, return_indices=True))
+
+
 def _extend_material(image, mask):
-    """Keep excluded intensities out of spline coefficients and gradients."""
+    """Reuse only geometry, always sampling intensities from the current frame."""
     if mask.all():
         return image
-    from scipy.ndimage import distance_transform_edt
-    nearest = distance_transform_edt(~mask, return_distances=False, return_indices=True)
-    return image[tuple(nearest)]
+    if mask.size <= 2_100_000:
+        nearest = _nearest_material(mask.shape, np.packbits(mask).tobytes())
+    else:
+        from scipy.ndimage import distance_transform_edt
+        nearest = tuple(distance_transform_edt(~mask, return_distances=False, return_indices=True))
+    return image[nearest]
 
 
 def _cuda_interior(ref, cur, source, destination, params, gx, gy, seed_xy, guess, progress_cb):
@@ -315,8 +329,20 @@ def run_rg_dic(
     # Occlusion cutoffs in icgn.py are fractions of the intensity range, so the
     # solver has to be told what range this data actually uses.
     intensity_scale = infer_intensity_scale(ref_f64, cur_image_raw)
-    cur_interp    = BSplineInterpolator(cur_image_raw)
-    grad_x, grad_y = image_gradient(ref_f64)
+    # These operate on different, immutable images. Finish preparation
+    # before growing domains, so the two pools never compete for cores.
+    from .mac_backend import ENABLED
+    limit = os.environ.get("CUTCORR_WORKERS", "")
+    cores = os.cpu_count() or 1
+    cap = max(1, int(limit)) if limit.isdecimal() else (max(1, cores // 2) if ENABLED else cores)
+    if ref_f64.size >= 128000 and min(cores, cap) > 1:
+        with ThreadPoolExecutor(max_workers=1) as prep:
+            current = prep.submit(BSplineInterpolator, cur_image_raw)
+            grad_x, grad_y = image_gradient(ref_f64)
+            cur_interp = current.result()
+    else:
+        cur_interp = BSplineInterpolator(cur_image_raw)
+        grad_x, grad_y = image_gradient(ref_f64)
     dx_sub, dy_sub = circular_subset(params.subset_radius)
     if seed_xy is None:
         ys_roi, xs_roi = np.where(roi_mask)
@@ -326,6 +352,7 @@ def run_rg_dic(
     # Changing the partition changes which seed points can initiate growth.
     partitions = (os.cpu_count() or 4) if n_total >= 200 else 1
     n_workers = max(1, min(partitions, n_total // 512))
+    n_workers = min(n_workers, cap)
 
     order  = np.lexsort((grid_x, grid_y))
     gx_s, gy_s = grid_x[order], grid_y[order]
@@ -387,7 +414,8 @@ def run_rg_dic(
         for (dxg, dyg), seed in zip(domains, domain_seeds)
     ]
 
-    if n_workers == 1:
+    n_workers = min(n_workers, len(args_list))
+    if n_workers <= 1:
         for args in args_list:
             _run_domain(*args)
     else:
@@ -483,9 +511,23 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
                 return guess, score, converged
         return guess, np.inf, False
 
+    from .mac_backend import interior_solver
+    fast = interior_solver(ref_f64, grad_x, grad_y, cur_interp, roi_mask,
+                           destination_mask, dx_sub, dy_sub, params, intensity_scale)
+
     def try_point(idx, p_guess, disp_limit):
         """Run IC-GN at grid point idx. Returns (accepted, p, cls)."""
         x, y = int(domain_gx[idx]), int(domain_gy[idx])
+        if fast is not None and attempts[idx] == 1 and idx not in sd_cache:
+            hit = fast(x, y, p_guess)
+            if hit is not None:
+                if "cpu_centres" in shared_state:
+                    shared_state["cpu_centres"][y, x] = True
+                p_opt, cls_opt = hit
+                good = (cls_opt < params.corr_cutoff and
+                        abs(p_opt[0] - p_guess[0]) < disp_limit and
+                        abs(p_opt[1] - p_guess[1]) < disp_limit)
+                return bool(good), p_opt, cls_opt
         sd_nb = get_sd(idx, x, y)
         if not sd_nb.valid:
             return False, None, np.inf
@@ -506,13 +548,15 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
         result.analyzed[y, x] = True
         solved[idx] = True
         best_cls[idx] = cls_opt
-        del sd_cache[idx]
+        sd_cache.pop(idx, None)
 
     # ---------------- seed ----------------
     # A domain whose seed is bad produces nothing at all, so try several
     # candidates rather than trusting the first one unconditionally.
-    seed_order = [seed_idx]
-    if n_pts > 1:
+    def seed_candidates():
+        yield seed_idx
+        if n_pts <= 1:
+            return
         # fall back to the highest-contrast subsets in the domain: contrast is
         # what actually determines whether a seed can converge
         contrast = np.array([
@@ -521,9 +565,9 @@ def _run_domain(ref_f64, cur_image_raw, cur_interp, grad_x, grad_y,
             for i in range(0, n_pts, max(1, n_pts // 400))
         ])
         cand = np.arange(0, n_pts, max(1, n_pts // 400))[np.argsort(-contrast)]
-        seed_order += [int(c) for c in cand[:12] if int(c) != seed_idx]
+        yield from (int(c) for c in cand[:12] if int(c) != seed_idx)
 
-    for cand_idx in seed_order:
+    for cand_idx in seed_candidates():
         if cancel_flag[0]:
             return
         cx_, cy_ = int(domain_gx[cand_idx]), int(domain_gy[cand_idx])

@@ -119,6 +119,7 @@ def load_source(path: Path, max_frames: int | None = None):
         "reference_sha256": _sha256(reference),
         "static_roi_sha256": _sha256(static_roi),
         "roi_sha256": roi_hash,
+        "edge_offset": int(attrs.get("edge_offset", 0)),
     }
     return reference, deformed, roi, origin, attrs, signature
 
@@ -185,6 +186,7 @@ class CorrelationCacheWriter:
         h = self.handle
         h.attrs.update({
             "sweep_cache_schema": SWEEP_SCHEMA,
+            "edge_offset": int(attrs.get("edge_offset", 0)),
             "sweep_complete": False,
             "source_hdf5": source_signature["path"],
             "source_size": source_signature["size"],
@@ -242,7 +244,8 @@ class CorrelationCacheWriter:
                              compression_opts=4)
         self.valid_counts.append(int(indices.size))
         self.corr_medians.append(float(np.median(corr)) if corr.size else np.nan)
-        self.handle.flush()
+        if index % 16 == 15:
+            self.handle.flush()
 
     def finish(self, elapsed: float) -> None:
         h = self.handle
@@ -280,6 +283,7 @@ def cache_is_complete(path: Path, signature: dict[str, Any],
             return bool(
                 handle.attrs.get("sweep_complete", False)
                 and int(handle.attrs.get("sweep_cache_schema", -1)) == SWEEP_SCHEMA
+                and int(handle.attrs.get("edge_offset", 0)) == signature.get("edge_offset", 0)
                 and int(handle.attrs.get("subset_radius", -1)) == radius
                 and int(handle.attrs.get("subset_spacing", -1)) == spacing
                 and int(handle.attrs.get("frame_count", -1)) == signature["frame_count"]
@@ -339,6 +343,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source", type=Path, default=Path("good_vid_result_1.h5"))
     parser.add_argument("--output", type=Path, default=Path("dic_parameter_sweep"))
     parser.add_argument("--backend", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--unloaded-pairs", help="One-based adjacent pairs, e.g. 1-4,8")
     parser.add_argument("--max-correlations", type=int)
     parser.add_argument("--max-frames", type=int,
                         help="Testing only: truncate the source sequence.")
@@ -386,11 +391,19 @@ def main(*, cpu_only: bool = False) -> int:
                  else (args.output / "STOP_AFTER_CURRENT").resolve())
     reference, deformed, roi, origin, attrs, signature = load_source(
         args.source, args.max_frames)
+    from strainx.core.noise_floor import parse_pairs, cache_noise
+    baseline = args.unloaded_pairs
+    if baseline is None:
+        baseline = ",".join(map(str, np.atleast_1d(attrs.get("unloaded_pairs", ()))))
+    pairs = parse_pairs(baseline, len(deformed), temporal_spans)
+    signature["unloaded_pairs"] = list(pairs)
     reference_path = signature["reference_image"]
     if max(temporal_spans) > len(deformed):
         parser = argparse.ArgumentParser()
         parser.error("Temporal spans cannot exceed the source frame count.")
 
+    if cpu_only or args.backend == "cpu":
+        os.environ["CUTCORR_CPU_ONLY"] = "1"
     if cpu_only or int(attrs.get("shape_order", 1)) != 1:
         backend = "cpu"
     elif args.backend == "auto":
@@ -620,6 +633,19 @@ def main(*, cpu_only: bool = False) -> int:
                            strain_windows, temporal_spans)
             print(f"TEMPORAL [{position}/{total}] 100.0% complete {path.name}",
                   flush=True)
+    if pairs and not args.dry_run:
+        for position, row in enumerate(rows, 1):
+            path = args.output / row["file"]
+            case = ParametricCase(path, row["subset_radius_px"], row["grid_spacing_px"],
+                                  len(deformed), np.nan, np.nan, derived_cache_path(path))
+            sweep = ParametricSweep([case], manifest_path=None, reference_image=reference_path,
+                                    strain_windows=strain_windows, temporal_spans=temporal_spans)
+            print(f"NOISE [{position}/{total}] 0.0% Mapping unloaded pairs for {path.name}", flush=True)
+            try:
+                cache_noise(sweep, 0, pairs, lambda: stop["after_current"] or stop_file.exists())
+            except InterruptedError:
+                return 130
+            print(f"NOISE [{position}/{total}] 100.0% Mapped {len(deformed)} pairs", flush=True)
     print(("All correlation, strain, and temporal checkpoints are complete."
            if args.precompute_temporal and any(span > 1 for span in temporal_spans)
            else "All correlation and derived-field checkpoints are complete."),

@@ -152,7 +152,7 @@ def test_compact_field_marker_sampling_matches_dense_field():
     expected = dense.get_trajectories_from_seeds([seed], 11)[0]
     actual = compact.get_trajectories_from_seeds([seed], 11)[0]
     assert actual["lost_at"] == expected["lost_at"]
-    assert actual["points"] == pytest.approx(expected["points"], abs=1e-9)
+    assert actual["points"] == pytest.approx(np.asarray(expected["points"]), abs=1e-9)
 
 
 def test_marker_positions_match_trajectory_endpoint():
@@ -173,7 +173,7 @@ def test_trail_truncation_keeps_the_recent_end():
     for trail in (1, 5, 20):
         cut = a.get_trajectories_from_seeds([seed], 59, trail)[0]["points"]
         assert len(cut) == trail + 1
-        assert cut == pytest.approx(full[-(trail + 1):], abs=1e-9)
+        assert cut == pytest.approx(np.asarray(full[-(trail + 1):]), abs=1e-9)
 
 
 def test_prefix_property():
@@ -182,7 +182,7 @@ def test_prefix_property():
     seed = (20.0, 150.0)
     short = a.get_trajectories_from_seeds([seed], 20)[0]["points"]
     long = a.get_trajectories_from_seeds([seed], 59)[0]["points"]
-    assert long[:len(short)] == pytest.approx(short, abs=1e-9)
+    assert long[:len(short)] == pytest.approx(np.asarray(short), abs=1e-9)
 
 
 def test_survives_a_gap_in_the_correlated_grid():

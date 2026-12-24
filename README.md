@@ -1,8 +1,10 @@
-# strainX
+# CutCorr
 
-strainX is an application for 2D Digital Image Correlation (DIC). It tracks a surface (preferably speckled) through an image sequence and reports displacement, velocity, strain, and strain-rate fields. 
-For those having a Nvidia Graphics card, we have added support for GPU acceleration using native C++/CUDA
-integration for the backend. (GPU version needs compilation, scripts provided)
+[Measurement guide and validation](docs/measurement-guide.md)
+
+CutCorr is an application for 2D Digital Image Correlation (DIC). It tracks a surface (preferably speckled) through an image sequence and reports displacement, velocity, strain, and strain-rate fields.
+On the Parameters page, **Auto acceleration** selects compatible hardware for
+each stage. Click it to switch to **CPU only** for reproducible CPU comparisons.
 
 This application is intended for planar, in-plane measurements. It does not
 perform stereo DIC or reconstruct out-of-plane motion.
@@ -72,7 +74,43 @@ python -m pip install -r requirements.txt
 python src/strainx/__main__.py
 ```
 
-### GPU supported build
+### Automatic acceleration
+
+The source launcher on Apple silicon uses the local Xcode command line tools
+to build a double-precision C++ affine solver in a temporary directory once
+per process. If the compiler is unavailable, the SciPy solver remains usable.
+No PyTorch installation is required.
+
+- **Correlation.** Auto checks the native NVIDIA library and the CUDA device
+  before dispatching first-order correlation. Second-order correlation uses the
+  CPU. On Apple silicon the CPU solver runs independent seed regions in parallel.
+  The image gradient and spline preparation overlap for large images. Each
+  image pair follows its predecessor to preserve motion estimates and masks.
+- **Hessian.** For a fixed reference subset and support, IC-GN forms the
+  normalized Jacobian and factors its normal matrix once. Iterations reuse
+  the factor. A changed mask or reference requires a fresh fit. The fast path
+  delegates clipped support and uncertain conditioning to the checked solver.
+- **Strain.** Aligned grids skip empty pixels between centres. Derivatives are
+  converted back to pixel coordinates. At spacing 3 this removes about eight
+  of every nine grid cells from the spatial fit. Cuts still separate materials.
+  Sweeps share integral images across windows and retain only the last repeated
+  grid radius.
+- **Apple GPU.** Auto tries Metal on eligible float32 spatial fits of at least
+  8,192 grid cells and radii of 1 to 12 cells. The first fit in a size, radius
+  and component-count class returns the CPU reference. Later fits use Metal
+  only if its measured time including transfers was over 10% lower and all four
+  gradients agreed within relative tolerance 0.00002 and absolute tolerance
+  0.000000001 with matching missing values. A failed dispatch falls back to CPU.
+  The terminal prints the calibration decision. CPU only keeps native CPU
+  acceleration and disables GPU selection.
+
+The Apple silicon default caps concurrent correlation workers at half the
+logical cores. Set `CUTCORR_WORKERS=1` to serialize those regions and image
+preparation, or specify another positive limit. The seed partition remains
+fixed when the limit changes. Set `CUTCORR_DISABLE_MAC=1` before launch to
+disable both native Apple paths. The first run includes compilation overhead.
+
+### NVIDIA CUDA build
 
 GPU analysis uses a native C++/CUDA shared library, for which the following build tools are required
 
@@ -99,14 +137,13 @@ build/native_cuda/bin/libstrainx_cuda.so         Linux single-config build
 ```
 
 Use `python scripts/build_cuda.py --clean` to remove only that native build tree
-before rebuilding. Restart strainX after rebuilding and select
-**Use CUDA for NCC + IC-GN** on the Parameters page.
+before rebuilding. Restart CutCorr after rebuilding and select
+**Auto acceleration** on the Parameters page.
 
 Native CUDA runs NCC seeding, affine IC-GN, wave propagation, temporal warm
 starts, recovery and plane fitting. Warm starts and interpolation differences
 can affect which fits converge, especially near material boundaries.
-The GPU backend currently supports only first order affine shape functions only;
-use CPU mode for second-order DIC.
+Auto routes second-order correlation to the CPU.
 
 ## Application workflow
 
@@ -552,3 +589,12 @@ strainX/
   Framework. *International Journal of Computer Vision*, 56(3), 221–255.
 - Sutton, M. A., Orteu, J. J., & Schreier, H. W. (2009). *Image Correlation for
   Shape, Motion and Deformation Measurements*. Springer.
+
+### Launching from a protected macOS folder
+
+If Terminal opens the source launcher but Python cannot read the adjacent source
+files, double-click `CutCorr-Standalone.command` in Finder. It contains a snapshot
+of the application code and uses the existing `~/cut_corr/bin/python` environment.
+It extracts the code into a private temporary directory and removes that copy on
+exit. Save your results in a permanent folder. To refresh the snapshot after
+committing changes, run `python3 scripts/build_mac_launcher.py` in the repository.

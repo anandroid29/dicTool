@@ -10,6 +10,7 @@ import numpy as np
 from typing import Optional
 from scipy.linalg import cho_factor, cho_solve, LinAlgError
 from .bspline import BSplineInterpolator
+from . import mac_backend
 
 # A subset must retain at least this fraction of its nominal pixels after ROI
 # clipping. A centre at a rectangular ROI corner retains roughly one quarter
@@ -243,7 +244,7 @@ def precompute_subset(
     occ_frac = float(np.mean(_occluded(f, intensity_scale)))
     r_nom = float(np.sqrt((dx_.astype(np.float64) ** 2 +
                           dy_.astype(np.float64) ** 2).max())) if n_px else 1.0
-    occ_asym = _occlusion_asymmetry(f, dx_.astype(np.float64), dy_.astype(np.float64),
+    occ_asym = 0.0 if not occ_frac else _occlusion_asymmetry(f, dx_.astype(np.float64), dy_.astype(np.float64),
                                     r_nom, intensity_scale)
     if occ_frac > MAX_OCCLUDED_FRACTION or occ_asym > MAX_OCCLUDED_ASYMMETRY:
         return SubsetData(center_x, center_y, dx_, dy_, np.zeros(n_px), 0.0,
@@ -316,6 +317,16 @@ def run_icgn(
     f_norm, sd, L_fac = subset.f_norm, subset.sd, subset.L_fac
     r_eff = subset.r_eff
 
+    if (mac_backend.ENABLED and order == 1
+            and type(cur_interp) is BSplineInterpolator and L_fac is not None):
+        native = mac_backend.affine(
+            cur_interp, subset, p, dx, dy, max_iter, conv_tol,
+            (OCCLUSION_FRACTION_LOW * intensity_scale,
+             OCCLUSION_FRACTION_HIGH * intensity_scale,
+             MAX_OCCLUDED_FRACTION, MAX_OCCLUDED_ASYMMETRY))
+        if native is not None:
+            return native
+
     H_im, W_im = cur_interp.shape
 
     converged = False
@@ -348,7 +359,7 @@ def run_icgn(
         # otherwise-good correlation. Check directly instead of inferring it
         # from the fit quality.
         g_occ_frac = float(np.mean(_occluded(g, intensity_scale)))
-        g_occ_asym = _occlusion_asymmetry(g, dx, dy, r_eff, intensity_scale)
+        g_occ_asym = 0.0 if not g_occ_frac else _occlusion_asymmetry(g, dx, dy, r_eff, intensity_scale)
         if g_occ_frac > MAX_OCCLUDED_FRACTION or g_occ_asym > MAX_OCCLUDED_ASYMMETRY:
             break
 
@@ -419,21 +430,5 @@ def run_icgn(
             converged = True
             break
 
-    # Report the correlation of the parameters actually being returned.
-    ox, oy = warp_points(best_p, dx, dy)
-    x_cur, y_cur = cx + ox, cy + oy
-    if (x_cur.min() < -0.5 or x_cur.max() > W_im - 0.5 or
-            y_cur.min() < -0.5 or y_cur.max() > H_im - 0.5):
-        return best_p, np.inf, False
-    g = cur_interp.eval(x_cur, y_cur)
-    g_occ_frac = float(np.mean(_occluded(g, intensity_scale)))
-    g_occ_asym = _occlusion_asymmetry(g, dx, dy, r_eff, intensity_scale)
-    if g_occ_frac > MAX_OCCLUDED_FRACTION or g_occ_asym > MAX_OCCLUDED_ASYMMETRY:
-        return best_p, np.inf, False
-    g_c = g - g.mean()
-    sigma_g = float(np.sqrt((g_c ** 2).sum()))
-    if sigma_g < 1e-12:
-        return best_p, np.inf, False
-    final_CLS = float((((g_c / sigma_g) - f_norm) ** 2).sum())
-
-    return best_p, final_CLS, converged
+    # best_p is copied at the same iterate as this score, before composition.
+    return best_p, best_CLS, converged

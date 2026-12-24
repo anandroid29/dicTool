@@ -88,6 +88,7 @@ class FieldFamilySelector(QWidget):
         for key, (label, unit) in self.fields.items():
             button = QToolButton()
             button.setText(field_short(key))
+            button.setMinimumSize(34, 30)
             button.setToolTip(f"{label} ({unit})" if unit else label)
             button.setCheckable(True)
             button.clicked.connect(lambda _checked, name=key: self.set_field(name))

@@ -10,7 +10,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QObject, QThread
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFileDialog, QFrame, QSizePolicy,
-    QMessageBox, QProgressDialog,
+    QMessageBox, QProgressDialog, QStyle,
 )
 
 from strainx.core.units import Calibration
@@ -126,14 +126,9 @@ class _ImportCard(QFrame):
         lay.setContentsMargins(22, 20, 22, 18)
         lay.setSpacing(9)
 
-        kind = QLabel(source_type.upper())
-        kind.setStyleSheet(
-            f"color:#74a6c9; background:#282b2e; border:1px solid #3c4247; "
-            "border-radius:3px; padding:3px 8px; font-size:9px; "
-            "font-weight:700; letter-spacing:1px;")
-        kind.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        lay.addWidget(kind, 0, Qt.AlignmentFlag.AlignLeft)
-
+        source = QLabel(source_type.upper())
+        source.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
+        lay.addWidget(source)
         t = QLabel(title)
         t.setStyleSheet(
             f"color:{C_TEXT}; font-size:17px; font-weight:700; "
@@ -162,10 +157,18 @@ class _ImportCard(QFrame):
         self.setStyleSheet(self._normal_style)
         super().leaveEvent(e)
 
-    def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
+    def mousePressEvent(self, event):
+        self._pressed = event.button() == Qt.MouseButton.LeftButton
+        if self._pressed:
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        activate = (getattr(self, "_pressed", False) and
+                    event.button() == Qt.MouseButton.LeftButton and
+                    self.rect().contains(event.position().toPoint()))
+        self._pressed = False
+        if activate and getattr(self, "_enabled", True):
             self.clicked.emit()
-        super().mousePressEvent(e)
 
 
 # Compatibility name retained for integrations that imported the old dialog.
@@ -209,37 +212,12 @@ class WelcomePage(QWidget):
         hero_lay.setContentsMargins(64, 30, 64, 28)
         hero_lay.setSpacing(8)
 
-        product = QLabel("STRAINX  /  MEASUREMENT WORKSPACE")
-        product.setStyleSheet(
-            f"color:#74a6c9; font-size:10px; font-weight:700; "
-            "letter-spacing:1.8px;")
-        hero_lay.addWidget(product)
-
-        logo = QLabel("Measure motion. Quantify deformation.")
+        logo = QLabel("CutCorr")
         logo.setStyleSheet(
             f"color:{C_TEXT}; font-size:30px; font-weight:750;"
         )
         hero_lay.addWidget(logo)
 
-        tagline = QLabel(
-            "Digital image correlation for displacement, velocity, strain "
-            "rate and accumulated strain.")
-        tagline.setStyleSheet(f"color:{C_TEXT2}; font-size:13px;")
-        tagline.setWordWrap(True)
-        hero_lay.addWidget(tagline)
-
-        capabilities = QHBoxLayout()
-        capabilities.setSpacing(8)
-        for text in ("DISPLACEMENT", "VELOCITY", "STRAIN RATE", "STRAIN"):
-            chip = QLabel(text)
-            chip.setStyleSheet(
-                "color:#a2a8ad; background:#282b2e; border:1px solid #3c4247; "
-                "border-radius:3px; padding:4px 9px; font-size:9px; "
-                "font-weight:650; letter-spacing:0.6px;")
-            chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            capabilities.addWidget(chip)
-        capabilities.addStretch()
-        hero_lay.addLayout(capabilities)
         root.addWidget(hero)
 
         sep = QFrame()
@@ -256,11 +234,6 @@ class WelcomePage(QWidget):
         section_title.setStyleSheet(
             f"color:{C_TEXT}; font-size:18px; font-weight:700;")
         body_lay.addWidget(section_title)
-        section_copy = QLabel(
-            "Start from a recording, an image sequence, or a saved session.")
-        section_copy.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
-        body_lay.addWidget(section_copy)
-
         cards_row = QHBoxLayout()
         cards_row.setSpacing(16)
 
@@ -336,7 +309,8 @@ class WelcomePage(QWidget):
             f"border-top:1px solid {C_BORDER};}}")
         footer_lay = QHBoxLayout(footer)
         footer_lay.setContentsMargins(60, 14, 60, 14)
-        modes = QPushButton("← Analysis modes")
+        modes = QPushButton("Analysis modes")
+        modes.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
         go_modes = getattr(self._wizard, "go_modes", None)
         if callable(go_modes):
             modes.clicked.connect(go_modes)

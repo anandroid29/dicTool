@@ -33,3 +33,6 @@ Lab Data/
 *.xlsx
 /dist/
 logs/
+
+# Generated from the committed source tree by scripts/build_mac_launcher.py
+/CutCorr-Standalone.command

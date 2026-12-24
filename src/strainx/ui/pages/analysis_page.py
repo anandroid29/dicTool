@@ -124,7 +124,7 @@ class AnalysisPage(QWidget):
         self._log.setStyleSheet(
             f"QPlainTextEdit {{ background:{C_CARD}; color:{C_TEXT2}; "
             f"border:1px solid {C_BORDER}; border-radius:3px; "
-            "font-family:Consolas,monospace; font-size:10px; padding:5px; }}")
+            "font-family:Consolas,monospace; font-size:10px; padding:5px; }")
         body_lay.addWidget(self._log)
 
         # Status text
@@ -141,7 +141,8 @@ class AnalysisPage(QWidget):
         self._elapsed_lbl  = _stat_label("Elapsed", "0:00")
         self._frames_lbl   = _stat_label("Frames",  "0 / 0")
 
-        for w in (self._elapsed_lbl, self._frames_lbl):
+        self._eta = _stat_label("Est. remaining", "—")
+        for w in (self._elapsed_lbl, self._eta, self._frames_lbl):
             stats_row.addWidget(w)
 
         body_lay.addLayout(stats_row)
@@ -203,6 +204,7 @@ class AnalysisPage(QWidget):
         self._worker_error = None
         self._stop_requested = False
         self._progress_queue = queue.SimpleQueue()
+        self._eta.findChild(QLabel, "value").setText("—")
         self._t_start = time.perf_counter()
         self._timer.start()
 
@@ -233,6 +235,10 @@ class AnalysisPage(QWidget):
             if getattr(self._wizard, "analysis_mode", None) == "parametric":
                 self._run_parametric_analysis(analysis, use_gpu)
                 return
+            if use_gpu:
+                from strainx.core.cuda_native import native_cuda_available
+                use_gpu = (getattr(analysis.params, "shape_order", 1) == 1
+                           and native_cuda_available())
             analysis.run(
                 progress_cb=lambda f, m: self._progress_queue.put(
                     (float(f), float(f), str(m))),
@@ -273,7 +279,7 @@ class AnalysisPage(QWidget):
 
         command.extend([
             "--source", str(source), "--output", str(output),
-            "--backend", "gpu" if use_gpu else "cpu",
+            "--backend", "auto" if use_gpu else "cpu",
             "--radii", encode(ranges["subset_radius"]),
             "--spacings", encode(ranges["subset_spacing"]),
             "--strain-windows", encode(ranges["strain_window"]),
@@ -332,6 +338,9 @@ class AnalysisPage(QWidget):
                     if line.startswith("TEMPORAL ") else
                     0.8 * phase_fraction if precompute_phase else
                     phase_fraction)
+                if getattr(analysis, "unloaded_pairs", ()):
+                    process_fraction = (0.95 + 0.05 * phase_fraction
+                                        if line.startswith("NOISE ") else 0.95 * process_fraction)
                 last_case_fraction = case_fraction
             else:
                 case_fraction = last_case_fraction
@@ -617,6 +626,10 @@ class AnalysisPage(QWidget):
 
     def _tick_elapsed(self) -> None:
         s = int(time.perf_counter() - self._t_start)
+        progress = self._process_pbar.value() / self._process_pbar.maximum()
+        remaining = round(s * (1 - progress) / progress) if progress > 0 else 0
+        self._eta.findChild(QLabel, "value").setText(
+            f"{remaining // 60}:{remaining % 60:02d}" if progress >= .01 and s else "—")
         self._elapsed_lbl.findChild(QLabel, "value").setText(
             f"{s // 60}:{s % 60:02d}"
         )

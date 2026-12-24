@@ -37,6 +37,7 @@ class ROITool(Enum):
     ERASE     = auto()
     EDIT_MASK = auto()
     BRUSH = auto()
+    SEED = auto()
 
 
 POLYGON_SNAP_RADIUS_PX: int = 12
@@ -680,7 +681,8 @@ class ImageCanvas(QWidget):
                 self.update()
             return
 
-        if event.button() == Qt.MouseButton.RightButton:
+        if (event.button() == Qt.MouseButton.RightButton or
+                (event.button() == Qt.MouseButton.LeftButton and self._tool == ROITool.SEED)):
             if self._tool in (ROITool.POLYGON, ROITool.POLYLINE) and self._poly_pts:
                 self._poly_pts.pop();
                 self._poly_snapped = False;
@@ -689,7 +691,7 @@ class ImageCanvas(QWidget):
                 return
             img_pt = self._widget_to_image(pos)
             if self.seed_enabled and img_pt and self._image_arr is not None:
-                x, y = int(round(img_pt.x())), int(round(img_pt.y()))
+                x, y = int(img_pt.x()), int(img_pt.y())
                 H, W = self._image_arr.shape
                 if 0 <= x < W and 0 <= y < H:
                     # ── ONLY place seed if an ROI exists and the point is inside it ──
@@ -832,7 +834,7 @@ class ImageCanvas(QWidget):
             self.cursor_moved.emit(px, py, float("nan"))
 
     def mouseReleaseEvent(self, event) -> None:
-        if self._marker_drag:
+        if self._marker_drag and event.button() == Qt.MouseButton.LeftButton:
             self._marker_drag = False
             self.markers_changed.emit(self.markers)
             return
@@ -860,8 +862,13 @@ class ImageCanvas(QWidget):
                 self._erase_pts = []
 
     def wheelEvent(self, event) -> None:
-        delta  = event.angleDelta().y()
-        factor = 1.15 if delta > 0 else 1.0 / 1.15
+        delta = event.pixelDelta().y() or event.angleDelta().y()
+        if not delta:
+            event.ignore()
+            return
+        # Trackpads send many small deltas and zero-delta gesture endings.
+        target = self._zoom * 1.15 ** max(-4, min(4, delta / 120))
+        factor = max(0.1, min(target, 40.0)) / self._zoom
         pos    = event.position()
         self._pan_x = pos.x() + (self._pan_x - pos.x()) * factor
         self._pan_y = pos.y() + (self._pan_y - pos.y()) * factor
@@ -1015,19 +1022,6 @@ class ImageCanvas(QWidget):
                 painter.drawText(QPointF(sx + 0.7, sy + 0.7), label)
                 painter.setPen(marker_color(i))
                 painter.drawText(QPointF(sx, sy), label)
-
-        if self._marker_mode:
-            hint = ("MARKER MODE — click to place · drag to move · "
-                    "right-click or Del to remove")
-            f2 = QFont(); f2.setPointSize(8); f2.setBold(True)
-            painter.setFont(f2)
-            tw = painter.fontMetrics().horizontalAdvance(hint) + 16
-            bar = QRectF(8, 8, tw, 22)
-            painter.setBrush(QBrush(QColor(11, 22, 38, 225)))
-            painter.setPen(QPen(QColor(59, 130, 246, 200), 1))
-            painter.drawRoundedRect(bar, 4, 4)
-            painter.setPen(QColor("#9dc4ff"))
-            painter.drawText(bar, Qt.AlignmentFlag.AlignCenter, hint)
 
         if (self.show_cursor_readout and self._mouse_img and
                 self._image_arr is not None):

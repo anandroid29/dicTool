@@ -83,14 +83,15 @@ class _AccumulatedWindow:
         self.encountered = np.zeros(shape, dtype=bool)
 
     def _deposit(self) -> None:
-        snapshot = self.tracker.snapshot()
-        new = self.roi & ~self.encountered
+        x, y, snapshot = self.tracker.sparse_snapshot()
+        if not x.size:
+            return
+        new = self.roi[y, x] & ~self.encountered[y, x]
         for name in self.names:
             new &= np.isfinite(snapshot[name])
-        if not new.any():
-            return
-        self.effective[new] = snapshot["Eeff_inf"][new]
-        self.encountered[new] = True
+        cells = y[new], x[new]
+        self.effective[cells] = snapshot["Eeff_inf"][new]
+        self.encountered[cells] = True
 
     def advance(self, frame: int, valid: np.ndarray, u: np.ndarray,
                 v: np.ndarray, gradients: dict[str, np.ndarray]
@@ -101,8 +102,8 @@ class _AccumulatedWindow:
             self.tracker.seed()
             self._deposit()
         else:
-            self.tracker.seed(valid)
-            self._deposit()
+            if self.tracker.seed(valid):
+                self._deposit()
             self.tracker.advance(
                 u, v, gradients["dVx_dx"], gradients["dVx_dy"],
                 gradients["dVy_dx"], gradients["dVy_dy"])
@@ -211,7 +212,8 @@ def build_derived_cache(
                 valid.reshape(-1)[indices] = True
                 for window, gradients in iter_velocity_strains_multi_window(
                         u, v, valid, canonical_windows, spacing,
-                        use_gpu=use_gpu and spacing == 1):
+                        use_gpu=use_gpu and spacing == 1,
+                        edge_offset=int(correlation.attrs.get("edge_offset", 0))):
                     strains = accumulators[window].advance(
                         frame, valid, u, v, gradients)
                     derived = window_groups[window].create_group(
@@ -257,6 +259,8 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
     fixed_roi = analysis.reference_analysis_mask()
     p = analysis.params
     with h5py.File(target, "w") as handle:
+        if getattr(analysis, "unloaded_pairs", ()):
+            handle.attrs["unloaded_pairs"] = analysis.unloaded_pairs
         handle.attrs.update({
             "reference_image": str(analysis.ref_path),
             "strain_start_frame": int(getattr(analysis, "strain_start_frame", 0)),
@@ -266,6 +270,7 @@ def write_sweep_source(analysis, path: str | Path) -> Path:
                 if analysis.calibration.calibrated else 0.0),
             "display_unit": str(analysis.calibration.display_unit),
             "dynamic_roi": str(getattr(p, "dynamic_roi", "None")),
+            "edge_offset": int(p.edge_offset),
             "max_iter": int(p.max_iter),
             "conv_tol": float(p.conv_tol),
             "corr_cutoff": float(p.corr_cutoff),
@@ -340,6 +345,7 @@ class ParametricSweep:
                  calibration: Calibration | None = None):
         if not cases:
             raise ValueError("The parametric sweep contains no completed cases.")
+        self.unloaded_pairs = ()
         self.cases = cases
         self.manifest_path = manifest_path
         self.calibration = calibration or Calibration()
@@ -502,6 +508,8 @@ class ParametricSweep:
         sweep = cls(cases, manifest_path=manifest_path,
                     reference_image=reference, strain_windows=windows,
                     temporal_spans=temporal_spans, calibration=calibration)
+        if manifest_path:
+            sweep.unloaded_pairs = tuple(map(int, payload.get("source", {}).get("unloaded_pairs", ())))
         try:
             override = json.loads(sweep.display_calibration_path.read_text(
                 encoding="utf-8"))
@@ -590,6 +598,7 @@ class ParametricSweep:
             origin = (handle["strain_origin_mask"][:].astype(bool)
                       if "strain_origin_mask" in handle else roi)
             fps = float(handle.attrs.get("fps", 1.0))
+            offset = int(handle.attrs.get("edge_offset", 0))
             strain_start = int(handle.attrs.get("strain_start_frame", 0))
             frames = handle["correlations"]
             first = frames["frame_000000"]
@@ -616,7 +625,7 @@ class ParametricSweep:
         analysis.strain_start_frame = strain_start
         analysis.params = DICParams(
             subset_radius=case.subset_radius,
-            subset_spacing=case.grid_spacing,
+            subset_spacing=case.grid_spacing, edge_offset=offset,
             strain_window=max(int(getattr(case, "grid_spacing", 1)), 1))
         self._temporal_analyses[case_index] = analysis
         while len(self._temporal_analyses) > 1:

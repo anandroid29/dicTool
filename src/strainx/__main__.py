@@ -31,7 +31,7 @@ def main():
         cv2.ocl.setUseOpenCL(False)
 
     app = QApplication(sys.argv)
-    app.setApplicationName("strainX")
+    app.setApplicationName("CutCorr")
     app.setApplicationVersion("2.0.0")
     app.setFont(QFont("Inter, Segoe UI, Helvetica Neue, Arial", 11))
     w = Wizard()
