@@ -2,6 +2,7 @@
 params_page.py — Step 4: DIC parameters with live preview.
 """
 from __future__ import annotations
+from strainx.ui.theme import WARNING_STYLE
 import importlib.util
 from typing import TYPE_CHECKING
 import numpy as np
@@ -29,8 +30,8 @@ from strainx import CPU_ONLY
 def _section_label(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setStyleSheet(
-        f"color:{C_TEXT3}; font-size:9px; font-weight:700; "
-        f"text-transform:uppercase; letter-spacing:0.8px;"
+        f"color:{C_TEXT3}; font-size:11px; font-weight:700; "
+        f"text-transform:uppercase; letter-spacing:0.3px;"
     )
     return lbl
 
@@ -38,10 +39,10 @@ def _section_label(text: str) -> QLabel:
 # Panel and control widths. The label column previously got 140 px against a
 # 340 px fixed panel (292 px usable after margins), which left names like
 # "Correlation cutoff" elided and every spin box pinned at its 80 px minimum.
-_PANEL_W  = 540
-_LABEL_W  = 145
+_PANEL_W  = 500
+_LABEL_W  = 136
 _FIELD_W  = 104
-_UNIT_W   = 50
+_UNIT_W   = 44
 
 
 def _param_row(label: str, tooltip: str, widget: QWidget, unit: str = "") -> QHBoxLayout:
@@ -77,19 +78,20 @@ class _RangeEditor(QWidget):
             "QWidget#rangeEditor{background:transparent;border:none;}")
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setHorizontalSpacing(7)
+        layout.setHorizontalSpacing(8)
         layout.setVerticalSpacing(2)
         self._spins = []
         for column, (caption, value) in enumerate(
                 (("FROM", start), ("TO", stop), ("STEP", step))):
             label = QLabel(caption)
             label.setStyleSheet(
-                f"color:{C_TEXT3};font-size:9px;font-weight:700;")
+                f"color:{C_TEXT3};font-size:11px;font-weight:700;")
             layout.addWidget(label, 0, column)
             spin = QSpinBox()
             spin.setRange(minimum if column < 2 else 1, maximum)
             spin.setValue(value)
-            spin.setFixedWidth(84)
+            spin.setMinimumWidth(68)
+            layout.setColumnStretch(column, 1)
             spin.valueChanged.connect(self._emit_normalized)
             layout.addWidget(spin, 1, column)
             self._spins.append(spin)
@@ -142,7 +144,7 @@ class _ModeParameterField(QStackedWidget):
         if index == 0:
             self.setFixedSize(_FIELD_W, 30)
         else:
-            self.setFixedSize(270, 48)
+            self.setFixedSize(254, 48)
 
 
 class ParamsPage(QWidget):
@@ -169,17 +171,18 @@ class ParamsPage(QWidget):
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
 
-        from PyQt6.QtWidgets import QStyle
         back = QPushButton("Back")
-        back.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
-        back.setFixedWidth(90)
+        back.setFixedSize(84, 30)
         back.clicked.connect(self._wizard.go_before_params)
         top_lay.addWidget(back)
 
-        title = QLabel("Step 4  ·  Analysis parameters")
-        title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
-        top_lay.addWidget(title)
         top_lay.addStretch()
+
+        self._reset_view_btn = QPushButton("Reset zoom")
+        self._reset_view_btn.setFixedHeight(30)
+        self._reset_view_btn.setToolTip("Fit the preview image back into the viewport.")
+        self._reset_view_btn.clicked.connect(lambda: self._canvas.fit_image())
+        top_lay.addWidget(self._reset_view_btn)
 
         root.addWidget(top)
 
@@ -199,18 +202,17 @@ class ParamsPage(QWidget):
         # Right: parameters panel
         right = QWidget()
         right.setObjectName("paramsSidePanel")
-        right.setMinimumWidth(_PANEL_W - 4)
         right.setStyleSheet(
             f"QWidget#paramsSidePanel {{ background:{C_SURFACE}; "
             f"border-left:1px solid {C_BORDER}; }}")
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(20, 18, 20, 18)
-        right_lay.setSpacing(12)
+        right_lay.setContentsMargins(16, 16, 16, 16)
+        right_lay.setSpacing(10)
 
         # -- Subset --
-        right_lay.addWidget(_section_label("Noise floor · unloaded pairs"))
+        right_lay.addWidget(_section_label("Unloaded pairs"))
         self._baseline = QLineEdit()
-        self._baseline.setPlaceholderText("Optional   e.g. 1-5, 9, 12-15")
+        self._baseline.setPlaceholderText("Optional, e.g. 1–5, 9")
         self._baseline.setAccessibleName("Unloaded pairs")
         right_lay.addWidget(self._baseline)
         self._baseline_note = QLabel()
@@ -262,9 +264,9 @@ class ParamsPage(QWidget):
 
         self._support = QComboBox()
         self._support.setFixedWidth(196)
-        for label, fraction in (("Truncated · 30% minimum", .30),
-                                ("Truncated · 50% minimum", .50),
-                                ("Strict · full subset", 1.)):
+        for label, fraction in (("Truncated (30% minimum)", .30),
+                                ("Truncated (50% minimum)", .50),
+                                ("Full subset", 1.)):
             self._support.addItem(label, fraction)
         self._support.setCurrentIndex(max(0, self._support.findData(params.minimum_support)))
         self._support.currentIndexChanged.connect(self._on_param_changed)
@@ -280,7 +282,7 @@ class ParamsPage(QWidget):
         self._dyn_btn.setFixedHeight(28)
         self._dyn_btn.clicked.connect(self._wizard.go_dynamic_roi)
         right_lay.addLayout(_param_row(
-            "Dynamic ROI", "Per-frame mask layers, configured in Step 3.\n"
+            "Dynamic ROI", "Per-frame mask layers, configured.\n"
             "Useful for cutting experiments where material is removed.",
             self._dyn_btn, ""))
         self._dyn_lbl = QLabel("")
@@ -329,7 +331,7 @@ class ParamsPage(QWidget):
         self._field_temporal = _ModeParameterField(
             self._sp_temporal, self._range_temporal)
         temporal_row = _param_row(
-            "Temporal averaging", "Frame intervals in the motion-aware temporal window. "
+            "Temporal averaging", "Consecutive frames per non-overlapping mean. "
             "A span of 1 uses each frame directly.", self._field_temporal,
             "frames")
         self._temporal_row_widgets = [
@@ -364,14 +366,24 @@ class ParamsPage(QWidget):
         self._strain_warn.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self._strain_warn.setMinimumHeight(46)
-        self._strain_warn.setStyleSheet("color:#c2954f; font-size:11px;")
+        self._strain_warn.setStyleSheet(WARNING_STYLE)
         self._strain_warn.setVisible(False)
         right_lay.addWidget(self._strain_warn)
 
         right_lay.addWidget(self._separator())
-        right_lay.addWidget(_section_label("Optimizer"))
+        self._advanced = QPushButton("Advanced settings…")
+        self._advanced.setCheckable(True)
+        self._advanced.setFixedHeight(30)
+        right_lay.addWidget(self._advanced)
+        details = QWidget()
+        options = QVBoxLayout(details)
+        options.setContentsMargins(0, 6, 0, 6)
+        options.setSpacing(8)
+        details.hide()
+        self._advanced.toggled.connect(details.setVisible)
+        right_lay.addWidget(details)
+        options.addWidget(_section_label("Optimizer"))
 
-        # --- PASTE THIS NEW BLOCK RIGHT HERE ---
         reset_btn = QPushButton("Reset to defaults")
         reset_btn.setStyleSheet(
             "background: #282b2e; color: #94a3b8; border: 1px solid #3c4247; "
@@ -379,12 +391,12 @@ class ParamsPage(QWidget):
         )
         reset_btn.setFixedSize(_LABEL_W + 8 + _FIELD_W, 30)
         reset_btn.clicked.connect(self._reset_defaults)
-        right_lay.addWidget(reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        options.addWidget(reset_btn, 0, Qt.AlignmentFlag.AlignLeft)
         # ---------------------------------------
 
         self._sp_maxiter = spin(5, 200, params.max_iter, 5)
         self._sp_maxiter.valueChanged.connect(self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Max iterations", "Maximum IC-GN iterations per subset.",
             self._sp_maxiter, ""))
 
@@ -393,14 +405,14 @@ class ParamsPage(QWidget):
         # all max_iter iterations before being given up on.
         self._sp_tol = dspin(1e-4, 0.1, params.conv_tol, 1e-4, 5)
         self._sp_tol.valueChanged.connect(self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Convergence tol", "Stop IC-GN once an iteration moves the subset\n"
             "edge by less than this many pixels.",
             self._sp_tol, "px"))
 
         self._sp_cutoff = dspin(0.0, 4.0, params.corr_cutoff, 0.05, 2)
         self._sp_cutoff.valueChanged.connect(self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Correlation cutoff", "Discard subsets with ZNSSD above this\n"
             "(lower = stricter; 0.8 is a good starting value).",
             self._sp_cutoff, ""))
@@ -416,7 +428,7 @@ class ParamsPage(QWidget):
         self._cb_hole_recovery.setFixedWidth(196)
         self._cb_hole_recovery.currentIndexChanged.connect(
             self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Hole recovery",
             "Optional second correlation pass for failed subsets.\n"
             "Neighbour retry extrapolates a reliable adjacent affine result;\n"
@@ -428,14 +440,14 @@ class ParamsPage(QWidget):
         self._sp_hole_passes = spin(
             1, 20, int(getattr(params, "hole_recovery_passes", 3)), 1)
         self._sp_hole_passes.valueChanged.connect(self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Recovery passes",
             "Maximum second-pass attempts. Recovery stops early as soon as a\n"
             "pass produces no additional accepted correlations.",
             self._sp_hole_passes, ""))
 
-        right_lay.addWidget(self._separator())
-        right_lay.addWidget(_section_label("Shape function"))
+        options.addWidget(self._separator())
+        options.addWidget(_section_label("Shape function"))
 
         self._cb_order = QComboBox()
         self._cb_order.addItem("1st order affine (6 parameters)", 1)
@@ -444,7 +456,7 @@ class ParamsPage(QWidget):
             1 if int(getattr(params, "shape_order", 1)) >= 2 else 0)
         self._cb_order.setFixedWidth(196)
         self._cb_order.currentIndexChanged.connect(self._on_order_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "Shape order",
             "1st order models uniform stretch/shear inside the subset.\n"
             "2nd order also models curvature, reducing systematic error where\n"
@@ -458,7 +470,7 @@ class ParamsPage(QWidget):
             f"color:{C_TEXT2}; font-size:10px; background:{C_CARD};"
             f" border:1px solid {C_BORDER}; border-radius:3px; padding:6px;")
         self._order_note.setVisible(False)
-        right_lay.addWidget(self._order_note)
+        options.addWidget(self._order_note)
 
         self._order_probe_btn = QPushButton("Measure on these images")
         self._order_probe_btn.setFixedHeight(26)
@@ -467,14 +479,14 @@ class ParamsPage(QWidget):
             "reference image, and the strain curvature needed to justify it.")
         self._order_probe_btn.clicked.connect(self._probe_shape_order)
         self._order_probe_btn.setVisible(False)
-        right_lay.addWidget(self._order_probe_btn)
+        options.addWidget(self._order_probe_btn)
 
-        right_lay.addWidget(self._separator())
-        right_lay.addWidget(_section_label("Search"))
+        options.addWidget(self._separator())
+        options.addWidget(_section_label("Search"))
 
         self._sp_search = spin(5, 500, params.search_radius, 10)
         self._sp_search.valueChanged.connect(self._on_param_changed)
-        right_lay.addLayout(_param_row(
+        options.addLayout(_param_row(
             "NCC search radius", "Integer-pixel initial-guess search radius.",
             self._sp_search, "px"))
 
@@ -517,6 +529,7 @@ class ParamsPage(QWidget):
         # ── GPU Acceleration Toggle ───────────────────────────────────
         self._gpu_chk = QPushButton("CPU only")
         self._gpu_chk.setCheckable(True)
+        self._gpu_chk.toggled.connect(self._on_gpu_toggled)
         self._gpu_chk.setFixedHeight(32)
         self._gpu_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self._gpu_chk.setToolTip(
@@ -528,7 +541,7 @@ class ParamsPage(QWidget):
         foot_lay.addWidget(self._gpu_chk)
         self._gpu_chk.setVisible(not CPU_ONLY)
 
-        self._run_btn = FooterButton("▶  Run Analysis")
+        self._run_btn = FooterButton("Run analysis")
         self._run_btn.setProperty("class", "run")
         self._run_btn.setFixedHeight(38)
         self._run_btn.setMinimumWidth(160)
@@ -560,9 +573,13 @@ class ParamsPage(QWidget):
     def on_enter(self) -> None:
         from strainx.core.noise_floor import pair_label
         analysis = self._wizard.analysis
-        self._baseline.setText(pair_label(getattr(analysis, "unloaded_pairs", ())))
-        self._baseline_note.setText(
-            f"Pairs 1–{len(analysis.def_paths)}. Pair 1 links the reference to the next frame. "
+        source = (id(analysis), getattr(analysis, "ref_path", None), tuple(getattr(analysis, "def_paths", ())))
+        if getattr(self, "_baseline_source", None) != source:
+            self._baseline.setText(pair_label(getattr(analysis, "unloaded_pairs", ())))
+            self._baseline_source = source
+        self._baseline_note.hide()
+        self._baseline.setToolTip(
+            f"Pairs 1–{len(getattr(analysis, 'def_paths', ()))}. Pair 1 links the reference to the next frame. "
             "Choose stationary intervals for automatic P95 maps. Each span needs a full unloaded interval.")
         parametric = getattr(self._wizard, "analysis_mode", None) == "parametric"
         for field in (self._field_radius, self._field_spacing,
@@ -575,7 +592,7 @@ class ParamsPage(QWidget):
         for widget in self._temporal_row_widgets:
             widget.setVisible(parametric)
         self._run_btn.setText(
-            "▶  Run Parameter Sweep" if parametric else "▶  Run Analysis")
+            "Run sweep" if parametric else "Run analysis")
         self._sync_controls_from_model()
         img = self._wizard.analysis.strain_reference_image()
         if img is not None:
@@ -587,7 +604,12 @@ class ParamsPage(QWidget):
         # Show the mask the first interval will actually analyse. When dynamic
         # ROI is enabled this is the calibrated reference mask from Step 3,
         # rather than the larger static boundary behind it.
-        mask = self._wizard.analysis.reference_analysis_mask()
+        self._mask_error: str | None = None
+        try:
+            mask = self._wizard.analysis.reference_analysis_mask()
+        except Exception as exc:
+            self._mask_error = str(exc) or type(exc).__name__
+            mask = self._wizard.analysis.roi_mask
         self._preview_roi_mask = None if mask is None else mask.copy()
         if mask is not None:
             self._canvas.set_roi_mask(mask)
@@ -600,9 +622,29 @@ class ParamsPage(QWidget):
 
         # Trigger parameter refresh to draw the subset radius
         self._on_param_changed()
+        if self._mask_error:
+            self._dyn_lbl.setStyleSheet(WARNING_STYLE)
+            self._dyn_lbl.setText(f"Dynamic ROI error: {self._mask_error}")
+            self._run_btn.setEnabled(False)
+        else:
+            self._dyn_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
+            self._run_btn.setEnabled(True)
 
     def on_leave(self) -> None:
         self._preview_roi_mask = None
+
+    def reset_page(self) -> None:
+        self._baseline_source = None
+        self._preview_roi_mask = None
+        self._mask_error = None
+        self._canvas.clear_roi(record_undo=False)
+        self._canvas.clear_result_overlay()
+
+    def _on_gpu_toggled(self, checked: bool) -> None:
+        if self._gpu_chk.isEnabled():
+            self._wizard.use_gpu = bool(checked)
+            self._wizard.analysis.prefer_gpu = bool(checked)
+        self._update_order_note()
 
     def _sync_controls_from_model(self) -> None:
         """Restore cached/model values without firing partial updates.
@@ -664,7 +706,7 @@ class ParamsPage(QWidget):
         self._support.blockSignals(True)
         index = self._support.findData(support)
         if index < 0 and .2 <= support <= 1:
-            self._support.addItem(f"Saved · {support:.1%} minimum", support)
+            self._support.addItem(f"Saved ({support:.1%} minimum)", support)
             index = self._support.count() - 1
         self._support.setCurrentIndex(max(0, index))
         self._support.blockSignals(False)
@@ -722,12 +764,12 @@ class ParamsPage(QWidget):
 
         method = getattr(p, "dynamic_roi", "None")
         if method in ("None", None):
-            self._dyn_lbl.setText("Off. The static ROI applies to every frame.")
+            self._dyn_lbl.setText("Static ROI")
         else:
             a = self._wizard.analysis
             count = sum(layer["enabled"] for layer in getattr(a, "fixed_layers", []))
             state = "Reviewed" if getattr(a, "approved_masks", None) is not None else "Live"
-            self._dyn_lbl.setText(f"{state} · {count} enabled mask(s)" if method == "Layers" else method)
+            self._dyn_lbl.setText(f"{state} ({count} enabled)" if method == "Layers" else method)
 
         if hasattr(self._canvas, "set_subset_radius"):
             self._canvas.set_subset_radius(p.subset_radius)
@@ -751,11 +793,9 @@ class ParamsPage(QWidget):
                 logical = correlations * len(windows)
                 total = sum(counts)
                 self._grid_lbl.setText(
-                    f"{correlations:,} reusable correlations · "
-                    f"{logical * len(self._range_temporal.expanded()):,} logical cases\n"
-                    f"≈ {total:,} subset centres per frame across the sweep · "
-                    f"{len(windows)} strain windows and "
-                    f"{len(self._range_temporal.expanded())} temporal spans")
+                    f"{correlations:,} correlations    "
+                    f"{logical * len(self._range_temporal.expanded()):,} configurations\n"
+                    f"≈ {total:,} subset centres per frame across the sweep")
                 # HDF5 compression varies with image texture. Estimate stored
                 # float/index payload and expose a range rather than a false
                 # byte-exact promise.
@@ -781,10 +821,7 @@ class ParamsPage(QWidget):
                             return f"{value:.1f} {unit}"
                         value /= 1024
                 self._disk_lbl.setText(
-                    f"Estimated storage: {human_size(low)}–{human_size(high)} "
-                    + ("(includes precomputed temporal cache)"
-                       if self._precompute_temporal.isChecked() else
-                       "(upper range if all temporal results are viewed)"))
+                    f"Estimated storage: {human_size(low)}–{human_size(high)}")
                 self._disk_lbl.setToolTip(
                     "Compressed estimate for correlation data, strain caches, "
                     "and all requested temporal spans/windows. "
@@ -795,8 +832,7 @@ class ParamsPage(QWidget):
             r, s = p.subset_radius, p.subset_spacing
             ys = np.arange(r, H - r, s)
             xs = np.arange(r, W - r, s)
-            cnt = sum(1 for y in ys for x in xs
-                      if y < mask.shape[0] and x < mask.shape[1] and mask[y, x])
+            cnt = np.count_nonzero(mask[np.ix_(ys[ys < mask.shape[0]], xs[xs < mask.shape[1]])])
             self._grid_lbl.setText(
                 f"≈ {cnt:,} subsets will be analysed\n"
                 f"({W}×{H} image, {s} px spacing)"
@@ -835,7 +871,7 @@ class ParamsPage(QWidget):
                           if value < spacing)
             if clamped:
                 self._strain_warn.setText(
-                    f"ℹ  {clamped} grid/strain-window pairings request fewer "
+                    f"{clamped} grid/strain-window pairings request fewer "
                     "than 3 grid points across. They remain listed separately, "
                     "but use the grid spacing as their effective fit radius.")
                 self._strain_warn.setVisible(True)
@@ -848,7 +884,7 @@ class ParamsPage(QWidget):
             n_pts = p.strain_points_per_axis(sw)
             point_word = "point" if n_pts == 1 else "points"
             self._strain_warn.setText(
-                f"⚠  {sw} px spans only {n_pts} grid {point_word} at "
+                f"{sw} px spans only {n_pts} grid {point_word} at "
                 f"{p.subset_spacing} px spacing: too few to fit a strain plane. "
                 f"{eff} px will be used instead.")
             self._strain_warn.setVisible(True)

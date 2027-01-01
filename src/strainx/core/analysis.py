@@ -331,6 +331,8 @@ class DICAnalysis:
         self.strain_start_frame: int = 0
         self.params:  DICParams      = DICParams()
         self.results: List[PairResult] = []
+        self.results_generation: int = 0
+        self.origin_generation: int = 0
         self.temporal_results = None
         self.temporal_pairs: list[tuple[int, int]] = []
         self.temporal_metadata: dict = {}
@@ -570,6 +572,19 @@ class DICAnalysis:
                     len(paths))
         return self.frame_image(index)
 
+    def _invalidate_temporal_caches(self, *, origin_changed: bool = False) -> None:
+        """Bump generation counters and drop derived caches keyed on results."""
+        self.results_generation = int(getattr(self, "results_generation", 0)) + 1
+        if origin_changed:
+            self.origin_generation = int(getattr(self, "origin_generation", 0)) + 1
+        for attr in ("_temporal_gradient_cache", "_temporal_strain_cache", "_path_cache"):
+            cache = getattr(self, attr, None)
+            if cache is not None:
+                try:
+                    cache.clear()
+                except Exception:
+                    pass
+
     def set_reference(self, path: str) -> None:
         # A reference owns every spatially dependent state below it. Keeping an
         # old ROI override or completed result after selecting new footage made
@@ -577,6 +592,7 @@ class DICAnalysis:
         self._release_loaded_hdf5()
         self.results.clear()
         self.unloaded_pairs = ()
+        self._invalidate_temporal_caches(origin_changed=True)
         self.ref_path = path
         self._ref_image = _load_image(path)
         self._preview_frame_index = None
@@ -597,6 +613,7 @@ class DICAnalysis:
         # a frame is added.
         self._release_loaded_hdf5()
         self.results.clear()
+        self._invalidate_temporal_caches()
         self.approved_masks = None
         self.def_paths.append(path)
 
@@ -608,6 +625,7 @@ class DICAnalysis:
         self._preview_frame_index = None
         self._preview_frame_image = None
         self.results.clear()
+        self._invalidate_temporal_caches()
         self.dynamic_frame_overrides = {}
         self.dynamic_future_overrides = {}
 
@@ -619,9 +637,10 @@ class DICAnalysis:
         self._roi_mask = mask.astype(bool)
         if self._strain_origin_mask is not None:
             self._strain_origin_mask &= self._roi_mask
-        self.dynamic_frame_overrides = {}
-        self.dynamic_future_overrides = {}
+        # Same reference: preserve hand-drawn overrides. Analysis clips
+        # them against the updated boundary. New references reset them.
         self.results.clear()
+        self._invalidate_temporal_caches(origin_changed=True)
 
     def set_strain_origin_mask(self, mask: np.ndarray) -> None:
         if self._ref_image is not None and mask.shape != self._ref_image.shape:
@@ -629,11 +648,12 @@ class DICAnalysis:
                 f"Strain-origin mask shape {mask.shape} != reference "
                 f"{self._ref_image.shape}")
         self._release_loaded_hdf5()
-        origin = np.asarray(mask, dtype=bool)
+        origin = np.array(mask, dtype=bool, copy=True)
         if self._roi_mask is not None:
             origin &= self._roi_mask
         self._strain_origin_mask = origin
         self.results.clear()
+        self._invalidate_temporal_caches(origin_changed=True)
 
     def set_strain_origin_from_file(self, path: str) -> None:
         if self._ref_image is None:
@@ -645,6 +665,7 @@ class DICAnalysis:
         self._release_loaded_hdf5()
         self._strain_origin_mask = None
         self.results.clear()
+        self._invalidate_temporal_caches(origin_changed=True)
 
     def set_roi_from_file(self, path: str) -> None:
         if self._ref_image is None:
@@ -670,6 +691,7 @@ class DICAnalysis:
         self.dynamic_frame_overrides = {}
         self.dynamic_future_overrides = {}
         self.results.clear()
+        self._invalidate_temporal_caches(origin_changed=True)
 
     @property
     def reference_image(self) -> Optional[np.ndarray]:
@@ -724,6 +746,7 @@ class DICAnalysis:
         self._cancel[0] = False
         self._release_loaded_hdf5()
         self.results.clear()
+        self._invalidate_temporal_caches()
         if self._ref_image is None:
             raise RuntimeError("No reference image.")
         if not self.def_paths:
@@ -829,6 +852,7 @@ class DICAnalysis:
         self._cancel[0] = False
         self._release_loaded_hdf5()
         self.results.clear()
+        self._invalidate_temporal_caches()
 
         if self._ref_image is None or not self.def_paths:
             raise RuntimeError("Missing reference or deformed images.")
@@ -1775,7 +1799,8 @@ class DICAnalysis:
             lock = threading.RLock()
             self._temporal_gradient_cache = cache
             self._temporal_gradient_lock = lock
-        key = (id(result), int(strain_window), self.params.edge_offset, bool(use_gpu))
+        gen = int(getattr(self, "results_generation", 0))
+        key = (gen, id(result), int(strain_window), self.params.edge_offset, bool(use_gpu))
         with lock:
             hit = cache.get(key)
             if hit is not None:
@@ -1865,14 +1890,13 @@ class DICAnalysis:
             self._temporal_strain_cache = cache
             self._temporal_strain_lock = lock
         result_signature = (
-            id(self.results), len(self.results),
-            id(self.results[0]) if self.results else 0,
-            id(self.results[-1]) if self.results else 0,
+            int(getattr(self, "results_generation", 0)),
+            len(self.results),
         )
         key = (result_signature, first, limit,
                int(strain_window), self.params.edge_offset, bool(use_gpu),
                int(getattr(self, "strain_start_frame", 0)),
-               id(getattr(self, "_strain_origin_mask", None)))
+               int(getattr(self, "origin_generation", 0)))
         with lock:
             if cancel_flag is not None and cancel_flag[0]:
                 raise RuntimeError("Temporal calculation cancelled.")
@@ -2127,7 +2151,8 @@ class DICAnalysis:
 
         if include_strain:
             # Accumulated strain belongs to the complete analysis history
-            # ending at j, not merely to this smoothing window i→j.
+            # spanning the selected range. Bulk sequences have a separate
+            # history pass that carries strain across consecutive blocks.
             strain_sequence = self._temporal_accumulated_strains(
                 pair_window, use_gpu=use_gpu, progress_cb=progress_cb,
                 cancel_flag=cancel_flag, min_frame=i + 1, max_frame=j)
@@ -2533,7 +2558,7 @@ class DICAnalysis:
         )
         with h5py.File(path, "w") as f:
             # 1. Save Global Attributes
-            if self.unloaded_pairs:
+            if getattr(self, "unloaded_pairs", ()):
                 f.attrs["unloaded_pairs"] = self.unloaded_pairs
             f.attrs.update(dict(
                 result_schema=5,
@@ -2680,6 +2705,16 @@ class DICAnalysis:
                     group.attrs["pair_start"] = int(pairs[i][0])
                     group.attrs["pair_end"] = int(pairs[i][1])
                     write_result_group(group, res)
+                    observed = getattr(res, "observed_motion", None)
+                    if observed is not None:
+                        group.create_dataset("observed_indices", data=observed.indices,
+                                             compression="gzip", compression_opts=4)
+                        temporal.attrs["motion_support"] = "any_observed"
+                    support = getattr(res, "rate_support", None)
+                    if support is not None:
+                        group.create_dataset("rate_support", data=support.values.astype(np.uint32),
+                                             compression="gzip", compression_opts=4)
+                        temporal.attrs["rate_support_rule"] = "strict_majority"
             if progress_cb:
                 progress_cb(1.0)
 
@@ -2696,6 +2731,7 @@ class DICAnalysis:
         report(0.0, "Opening HDF5 session…")
         self._release_loaded_hdf5()
         self.results.clear()
+        self._invalidate_temporal_caches(origin_changed=True)
         self.approved_masks = None
         self.unloaded_pairs = ()
         self.def_paths.clear()
@@ -2713,7 +2749,9 @@ class DICAnalysis:
             report(0.04, "Reading session metadata…")
             result_schema = int(f.attrs.get("result_schema", 1))
             frame_keys = sorted(
-                key for key in f.keys() if key.startswith("frame_"))
+                (key for key in f.keys() if key.startswith("frame_")),
+                key=lambda k: (0, int(k.split("_", 1)[1]))
+                if k.split("_", 1)[1].isdigit() else (1, k))
             logical_bytes = 0
             if frame_keys:
                 first_frame = f[frame_keys[0]]

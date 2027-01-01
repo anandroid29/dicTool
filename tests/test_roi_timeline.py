@@ -210,8 +210,8 @@ def test_fixed_layers_priority_persistence_and_refresh(tmp_path, monkeypatch):
     page._stack.item(1).setCheckState(Qt.CheckState.Checked)
     up = page._layer_buttons.itemAt(2).widget()
     down = page._layer_buttons.itemAt(3).widget()
-    assert up.arrowType() == Qt.ArrowType.UpArrow
-    assert down.arrowType() == Qt.ArrowType.DownArrow
+    assert up.text() == "↑" and up.accessibleName() == "Move mask up"
+    assert down.text() == "↓" and down.accessibleName() == "Move mask down"
     assert not up.isEnabled() and down.isEnabled()
     down.click()
     assert a.reference_analysis_mask().all()
@@ -547,17 +547,22 @@ def test_mask_options_and_drawing_button_widths(tmp_path, monkeypatch):
             app.processEvents()
             for button in buttons.values():
                 assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()) + 8
-        top = page._reset_view_btn.parentWidget()
+        top = page._boundary_bar
         assert top.isAncestorOf(page._done_btn)
         assert all(top.isAncestorOf(b) for b in page._tool_buttons.values())
-        assert not page._operation.isVisible()
+        assert page._operation.isVisible()
         page._shortcuts["exclude"].activated.emit()
         assert page._operation.currentText() == "Include"
-        assert not page._properties.isVisible()
+        assert page._properties.isVisible()
         page._done_btn.click()
-        assert not page._properties.isVisible()
+        assert page._properties.isVisible()
         page._full_roi_btn.click()
-        assert not page._properties.isVisible()
+        from PyQt6.QtWidgets import QDialog, QPushButton
+        preview = page.findChild(QDialog, "regionPreview")
+        assert preview.isVisible()
+        assert not page._include.any()
+        preview.findChild(QPushButton, "applyRegion").click()
+        assert page._properties.isVisible()
         assert page._done_btn.isVisible()
         page._done_btn.click()
         assert page._properties.isVisible()
@@ -776,3 +781,78 @@ def test_canvas_keeps_raw_pixels_and_draws_yellow_above_decisions():
         for column in (20, 50, 80):
             assert image.pixelColor(int(column * zoom), int(20 * zoom)) == yellow
     canvas.close()
+
+
+def test_return_to_intensity_restores_preview_and_edits(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QApplication, QInputDialog
+    from strainx.ui.pages.dynamic_roi_page import DynamicROIPage
+    monkeypatch.setenv("STRAINX_SETTINGS_PATH", str(tmp_path / "prefs.json"))
+    app = QApplication.instance() or QApplication([])
+    a = DICAnalysis()
+    image = scene()[0]
+    path = str(tmp_path / "sample.png")
+    assert cv2.imwrite(path, np.uint8(image * 255))
+    a.set_reference(path)
+    a.add_deformed(path)
+    a.set_full_roi()
+    a.params.dynamic_roi = "Layers"
+    page = DynamicROIPage(SimpleNamespace(analysis=a, go_roi=lambda: None))
+    page.resize(1200,720)
+    page.show()
+    page.on_enter()
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("Material", True))
+    page._add_layer()
+    page._method.setCurrentText("Intensity")
+    page._upper_level.setValue(84)
+    assert page._upper.value() == 84
+    page._lower.setValue(22)
+    assert page._upper.minimum() == 22
+    page._upper_level.setValue(10)
+    assert page._upper_level.value() == page._upper.value() == 22
+    page._upper.setValue(84)
+    assert page._level.value() == 22 and page._lower.isVisible()
+    page._whole()
+    page._done_btn.click()
+    page._frame_slider.setValue(1)
+    page.on_leave()
+    page._canvas.release_display_buffers()
+    page.on_enter()
+    assert page._preview_frame == 1
+    assert page._upper_level.value() == page._upper.value() == 84
+    assert page._lower.value() == 22
+    assert page._undo_btn.isEnabled()
+    page.on_leave()
+    a.dynamic_frame_overrides = {1: {"exclude": image > 0.5}}
+    a.set_roi_mask(image > 0.2)
+    assert 1 in a.dynamic_frame_overrides
+    page.shutdown()
+    page.close()
+
+
+def test_entire_image_preview_cancel_apply_undo(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QApplication, QDialog, QPushButton
+    from strainx.ui.pages.roi_page import ROIPage
+    monkeypatch.setenv("STRAINX_SETTINGS_PATH", str(tmp_path / "prefs.json"))
+    app = QApplication.instance() or QApplication([])
+    image, src, _, _ = scene()
+    a = DICAnalysis()
+    a._ref_image = image
+    a.set_roi_mask(src.copy())
+    page = ROIPage(SimpleNamespace(analysis=a, go_welcome=lambda: None,
+                                   go_after_roi=lambda: None, seed_xy=None))
+    page.on_enter()
+    page._full_btn.click()
+    dialog = page.findChild(QDialog, "regionPreview")
+    np.testing.assert_equal(a.roi_mask, src)
+    dialog.reject()
+    np.testing.assert_equal(a.roi_mask, src)
+    page._full_btn.click()
+    dialog = next(d for d in page.findChildren(QDialog, "regionPreview") if d.isVisible())
+    dialog.findChild(QPushButton, "applyRegion").click()
+    assert a.roi_mask.all()
+    page._undo()
+    np.testing.assert_equal(a.roi_mask, src)
+    page.close()
+    app.processEvents()

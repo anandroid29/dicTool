@@ -43,8 +43,9 @@ def parse_pairs(text, count, spans=(1,)):
     for span in spans:
         if not baseline_ends(pairs, span):
             raise ValueError(f"Span {span} needs at least {span} consecutive unloaded pairs.")
-        if not any(i not in pairs for i in range(1, count+1)):
-            raise ValueError("Leave at least one measurement pair outside the baseline.")
+        if not any(all(k not in pairs for k in range(i-span+1, i+1))
+                   for i in range(span, count+1)):
+            raise ValueError("Leave a complete measurement span outside the baseline.")
     return tuple(sorted(pairs))
 
 
@@ -71,7 +72,7 @@ def _signature(case, pairs, windows, spans):
     import json
     stats = [(p.stat().st_size, p.stat().st_mtime_ns)
              for p in (case.path, case.derived_path)]
-    return json.dumps([1, stats, list(pairs), list(windows), list(spans)])
+    return json.dumps([2, stats, list(pairs), list(windows), list(spans)])
 
 
 def _case_fields(sweep, ci, raw, derived, frame, windows, span):
@@ -122,7 +123,10 @@ def _write_maps(group, count, span, pairs, read, stop):
             tables[key] = (bits, float(entry.attrs["floor"]))
     # Bit plane 0 records common support, plane 1 records strict exceedances.
     # Missing samples cannot be misread as below the floor.
+    selected = set(pairs)
     for frame in range(span-1, count):
+        if selected.intersection(range(frame + 2 - span, frame + 2)):
+            continue
         if stop():
             raise InterruptedError
         for key, idx, values in read(frame):
@@ -169,6 +173,8 @@ def cache_noise(sweep, ci, pairs, stop=lambda: False):
 def read_map(sweep, ci, frame, field, window, span):
     import h5py
     case = sweep.cases[ci]
+    if frame + 1 < span or set(sweep.unloaded_pairs).intersection(range(frame+2-span, frame+2)):
+        return None
     path = noise_path(case)
     if not path.exists() or not case.derived_path:
         return None

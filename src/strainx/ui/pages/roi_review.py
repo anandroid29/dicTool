@@ -3,7 +3,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
-    QProgressDialog, QPushButton, QSlider, QVBoxLayout, QWidget)
+    QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 from strainx.core.roi_timeline import generate
 from strainx.ui.image_canvas import ImageCanvas, OUTSIDE_ROI_COLOR
@@ -33,13 +33,27 @@ def build_masks(parent, analysis, mode, support):
 
 def run_task(parent, task, title, maximum):
     worker = ReviewTask(task)
-    dialog = QProgressDialog(title, "Cancel", 0, maximum, parent)
-    dialog.setAutoClose(False)
-    dialog.setAutoReset(False)
-    worker.progress.connect(dialog.setValue)
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Dynamic ROI")
+    dialog.setMinimumWidth(390)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 18, 20, 16)
+    layout.setSpacing(14)
+    layout.addWidget(QLabel(title))
+    progress = QProgressBar()
+    progress.setRange(0, maximum)
+    progress.setValue(0)
+    progress.setFormat("%v / %m")
+    progress.setMinimumHeight(22)
+    layout.addWidget(progress)
+    button = QPushButton("Cancel")
+    button.setAutoDefault(False)
+    layout.addWidget(button, 0, Qt.AlignmentFlag.AlignRight)
+    worker.progress.connect(progress.setValue)
     def cancel():
         worker.cancel[0] = True
-    dialog.canceled.connect(cancel)
+    button.clicked.connect(dialog.reject)
+    dialog.rejected.connect(cancel)
     worker.finished.connect(dialog.accept)
     worker.start()
     dialog.exec()

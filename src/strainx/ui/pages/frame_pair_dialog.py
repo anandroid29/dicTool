@@ -1,383 +1,118 @@
-"""
-frame_pair_dialog.py — build a playable sequence of smoothed frame intervals.
-
-A "pair" is two displayed frames treated as one longer measurement interval.
-Sliding pairs such as 1→4, 2→5, 3→6 retain temporal playback while reducing the
-share of each measurement contributed by adjacent-frame correlation noise.
-"""
-from __future__ import annotations
-
-from typing import List, Tuple
-
-from PyQt6.QtCore import Qt
+"""Select inclusive blocks of consecutive analysed frames."""
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QSpinBox, QListWidget, QListWidgetItem, QGroupBox, QFrame, QMessageBox,
-    QAbstractItemView,
+    QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget, QPushButton,
+    QSpinBox, QVBoxLayout,
 )
-
-from strainx.ui.theme import (
-    C_ACCENT, C_BORDER, C_CARD, C_RAISED, C_SURFACE,
-    C_TEXT, C_TEXT2, C_TEXT3, C_WARNING,
-)
-
-
-
-_BTN = (
-    f"QPushButton {{ background:{C_CARD}; color:{C_TEXT}; "
-    f"border:1px solid {C_BORDER}; border-radius:3px; font-size:11px; "
-    f"padding:5px 12px; }} "
-    f"QPushButton:hover {{ background:{C_RAISED}; }} "
-    f"QPushButton:disabled {{ color:{C_TEXT3}; }}"
-)
-_BTN_ACCENT = (
-    f"QPushButton {{ background:{C_ACCENT}; color:#fff; border:none; "
-    f"border-radius:3px; font-size:12px; font-weight:700; padding:6px 18px; }} "
-    f"QPushButton:hover {{ background:#74a6c9; }} "
-    f"QPushButton:disabled {{ background:{C_CARD}; color:{C_TEXT3}; }}"
-)
-_SPIN = (
-    f"QSpinBox {{ background:{C_CARD}; color:{C_TEXT}; "
-    f"border:1px solid {C_BORDER}; border-radius:3px; padding:4px 6px; "
-    f"font-size:11px; }}"
-)
+from strainx.ui.theme import C_TEXT2, C_SURFACE, WARNING_STYLE
 
 
 class FramePairDialog(QDialog):
-    """Build a list of (frame_a, frame_b) pairs. Frames are 0-based on the way
-    out; everything shown to the user is 1-based to match the results view."""
-
-    def __init__(self, n_frames: int, fps: float = 1.0,
-                 existing: List[Tuple[int, int]] | None = None,
-                 strain_window: int = 5, grid_spacing: int = 1,
-                 existing_mode: str = "custom",
-                 parent=None) -> None:
+    def __init__(self, n_frames, fps=1.0, existing=None, strain_window=5,
+                 grid_spacing=1, existing_mode="frame_mean", parent=None, tensor_first=False):
         super().__init__(parent)
-        self.setWindowTitle("Smoothed frame-pair sequence")
-        self.setMinimumWidth(520)
-        self.setModal(True)
-        self.setStyleSheet(
-            f"QDialog {{ background:{C_SURFACE}; }} "
-            f"QLabel {{ background:transparent; color:{C_TEXT}; font-size:11px; }} "
-            f"QGroupBox {{ color:{C_TEXT2}; font-size:10px; font-weight:700; "
-            f"  border:1px solid {C_BORDER}; border-radius:3px; "
-            f"  margin-top:8px; padding-top:12px; }} "
-            f"QGroupBox::title {{ subcontrol-origin:margin; left:8px; }} "
-            f"QListWidget {{ background:{C_CARD}; color:{C_TEXT}; "
-            f"  border:1px solid {C_BORDER}; border-radius:3px; font-size:11px; }} "
-            f"QListWidget::item {{ padding:4px 6px; }} "
-            f"QListWidget::item:selected {{ background:{C_RAISED}; "
-            f"  border-left:2px solid {C_ACCENT}; }}"
-        )
+        self.setWindowTitle("Temporal averaging")
+        self.setStyleSheet(f"QDialog {{background:{C_SURFACE};}}")
+        self.resize(520, 440)
+        self._fps = fps
+        self._window = max(strain_window, grid_spacing)
+        lo, hi, span = 1, n_frames, min(5, n_frames)
+        if existing and existing_mode == "frame_mean":
+            lo, hi = existing[0][0] + 1, existing[-1][1] + 1
+            span = existing[0][1] - existing[0][0] + 1
 
-        self._n = int(n_frames)
-        self._fps = float(fps) if fps and fps > 0 else 1.0
-        self._pairs: List[Tuple[int, int]] = list(existing or [])
-        self._sequence_mode = (existing_mode if existing_mode in
-                               ("sliding", "non_overlapping") else "custom")
-        self._initial_strain_window = max(0, int(strain_window))
-        self._grid_spacing = max(1, int(grid_spacing))
-
-        self._build_ui()
-        self._refresh_list()
-
-    # -- construction ---------------------------------------------------
-
-    def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(6)
+        root.addLayout(form)
+        for col, (name, title, value) in enumerate((
+                ("_bulk_from", "First frame", lo), ("_bulk_to", "Last frame", hi),
+                ("_bulk_span", "Frames per block", span))):
+            box = QSpinBox()
+            box.setRange(2 if col == 2 else 1, max(2, n_frames))
+            box.setValue(value)
+            box.setMinimumHeight(34)
+            box.setKeyboardTracking(False)
+            box.setAccessibleName(title)
+            box.valueChanged.connect(self._rebuild_pairs)
+            setattr(self, name, box)
+            form.addWidget(QLabel(title), 0, col)
+            form.addWidget(box, 1, col)
+            form.setColumnStretch(col, 1)
 
-        title = QLabel("Build a smoothed frame-pair sequence")
-        title.setStyleSheet(f"color:{C_TEXT}; font-size:15px; font-weight:700;")
-        root.addWidget(title)
+        self.rate_method = QComboBox()
+        self.rate_method.setAccessibleName("Equivalent strain rate")
+        self.rate_method.addItems(["Mean of equivalent rates", "Equivalent of mean tensor"])
+        self.rate_method.setCurrentIndex(int(tensor_first))
+        self.rate_method.setToolTip(
+            "Mean of equivalent rates preserves reversing motion. "
+            "The mean tensor cancels opposite signed rates before computing the magnitude.")
+        root.addWidget(self.rate_method)
+        note = QLabel()
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color:{C_TEXT2};")
+        root.addWidget(note)
 
-        sub = QLabel(
-            "Each pair becomes one item on the Results timeline. A wider pair "
-            "averages motion over a longer interval, which reduces frame-to-frame "
-            "noise. Green-Lagrange strain is recomputed from the pair's composed "
-            "displacement rather than copied from either endpoint."
-        )
-        sub.setWordWrap(True)
-        sub.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
-        root.addWidget(sub)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
-        root.addWidget(line)
-
-        # ── Add a single pair ──────────────────────────────────────────
-        add_grp = QGroupBox("Add a pair")
-        ag = QGridLayout(add_grp)
-        ag.setSpacing(8)
-
-        ag.addWidget(QLabel("From frame"), 0, 0)
-        self._a_spin = QSpinBox()
-        self._a_spin.setRange(1, max(1, self._n))
-        self._a_spin.setValue(1)
-        self._a_spin.setStyleSheet(_SPIN)
-        self._a_spin.valueChanged.connect(self._sync_add_note)
-        ag.addWidget(self._a_spin, 0, 1)
-
-        ag.addWidget(QLabel("to frame"), 0, 2)
-        self._b_spin = QSpinBox()
-        self._b_spin.setRange(1, max(1, self._n))
-        self._b_spin.setValue(min(2, self._n))
-        self._b_spin.setStyleSheet(_SPIN)
-        self._b_spin.valueChanged.connect(self._sync_add_note)
-        ag.addWidget(self._b_spin, 0, 3)
-
-        add_btn = QPushButton("Add")
-        add_btn.setStyleSheet(_BTN)
-        add_btn.clicked.connect(self._add_pair)
-        ag.addWidget(add_btn, 0, 4)
-
-        self._add_note = QLabel("")
-        self._add_note.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
-        ag.addWidget(self._add_note, 1, 0, 1, 5)
-        root.addWidget(add_grp)
-
-        # ── Bulk add ───────────────────────────────────────────────────
-        # Typing out twenty consecutive pairs by hand is the common case and
-        # the most annoying one, so it gets a one-click path.
-        bulk_grp = QGroupBox("Add many at once")
-        bg = QGridLayout(bulk_grp)
-        bg.setSpacing(8)
-
-        bg.addWidget(QLabel("Frames"), 0, 0)
-        self._bulk_from = QSpinBox()
-        self._bulk_from.setRange(1, max(1, self._n))
-        self._bulk_from.setValue(1)
-        self._bulk_from.setStyleSheet(_SPIN)
-        bg.addWidget(self._bulk_from, 0, 1)
-
-        bg.addWidget(QLabel("to"), 0, 2)
-        self._bulk_to = QSpinBox()
-        self._bulk_to.setRange(1, max(1, self._n))
-        self._bulk_to.setValue(self._n)
-        self._bulk_to.setStyleSheet(_SPIN)
-        bg.addWidget(self._bulk_to, 0, 3)
-
-        bg.addWidget(QLabel("span"), 0, 4)
-        self._bulk_span = QSpinBox()
-        self._bulk_span.setRange(1, max(1, self._n - 1))
-        self._bulk_span.setValue(1)
-        self._bulk_span.setToolTip(
-            "Frames between the two ends of each pair.\n"
-            "1 pairs every frame with the next.")
-        self._bulk_span.setStyleSheet(_SPIN)
-        bg.addWidget(self._bulk_span, 0, 5)
-
-        seq_btn = QPushButton("Add sliding")
-        seq_btn.setStyleSheet(_BTN)
-        seq_btn.setToolTip(
-            "Advance one frame at a time: (1→4), (2→5), (3→6) …")
-        seq_btn.clicked.connect(lambda: self._add_bulk(overlap=True))
-        bg.addWidget(seq_btn, 1, 0, 1, 3)
-
-        blk_btn = QPushButton("Add non-overlapping")
-        blk_btn.setStyleSheet(_BTN)
-        blk_btn.setToolTip(
-            "Advance by the span without gaps: (1→4), (4→7), (7→10) …")
-        blk_btn.clicked.connect(lambda: self._add_bulk(overlap=False))
-        bg.addWidget(blk_btn, 1, 3, 1, 3)
-        root.addWidget(bulk_grp)
-
-        # Temporal smoothing and spatial derivative smoothing are independent.
-        # Keeping this value local to the pair sequence lets a user recalculate
-        # pair strains with more/less spatial support without changing the
-        # strain window used by the original single-frame analysis.
-        strain_grp = QGroupBox("Spatial strain recalculation")
-        sg = QGridLayout(strain_grp)
-        sg.setSpacing(8)
-        sg.addWidget(QLabel("Pair strain half-window"), 0, 0)
-        self._strain_window = QSpinBox()
-        self._strain_window.setRange(0, 2000)
-        self._strain_window.setValue(self._initial_strain_window)
-        self._strain_window.setSuffix(" px")
-        self._strain_window.setStyleSheet(_SPIN)
-        self._strain_window.setToolTip(
-            "Least-squares radius used when recomputing strain for this pair\n"
-            "sequence. Single-frame strain is unaffected.")
-        self._strain_window.valueChanged.connect(self._sync_strain_note)
-        sg.addWidget(self._strain_window, 0, 1)
-        self._strain_note = QLabel("")
-        self._strain_note.setWordWrap(True)
-        self._strain_note.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
-        sg.addWidget(self._strain_note, 1, 0, 1, 2)
-        root.addWidget(strain_grp)
-
-        # ── Current pairs ──────────────────────────────────────────────
-        root.addWidget(QLabel("Selected pairs"))
+        def explain(index):
+            method = ("Opposite rates cancel before the magnitude is calculated."
+                      if index else "Each frame contributes its rate magnitude.")
+            note.setText(method + " Rates require a majority of frames. "
+                         "Accumulated strain uses the last frame.")
+        self.rate_method.currentIndexChanged.connect(explain)
+        explain(self.rate_method.currentIndex())
+        self._count_lbl = QLabel()
+        root.addWidget(self._count_lbl)
         self._list = QListWidget()
-        self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._list.setMinimumHeight(150)
+        self._list.setUniformItemSizes(True)
+        self._list.setMinimumHeight(94)
+        self._list.setStyleSheet("QListWidget::item {padding:6px 10px;}")
         root.addWidget(self._list, 1)
-
-        row = QHBoxLayout()
-        self._count_lbl = QLabel("")
-        self._count_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
-        row.addWidget(self._count_lbl)
-        row.addStretch()
-        rm_btn = QPushButton("Remove selected")
-        rm_btn.setStyleSheet(_BTN)
-        rm_btn.clicked.connect(self._remove_selected)
-        row.addWidget(rm_btn)
-        clr_btn = QPushButton("Clear all")
-        clr_btn.setStyleSheet(_BTN)
-        clr_btn.clicked.connect(self._clear)
-        row.addWidget(clr_btn)
-        root.addLayout(row)
-
-        # ── Dialog buttons ─────────────────────────────────────────────
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
+        self._range_note = QLabel()
+        self._range_note.setWordWrap(True)
+        self._range_note.setStyleSheet(WARNING_STYLE)
+        root.addWidget(self._range_note)
+        actions = QHBoxLayout()
+        actions.addStretch()
         cancel = QPushButton("Cancel")
-        cancel.setStyleSheet(_BTN)
         cancel.clicked.connect(self.reject)
-        btn_row.addWidget(cancel)
-        self._ok_btn = QPushButton("Show sequence")
-        self._ok_btn.setStyleSheet(_BTN_ACCENT)
-        self._ok_btn.setDefault(True)
-        self._ok_btn.clicked.connect(self._accept_if_valid)
-        btn_row.addWidget(self._ok_btn)
-        root.addLayout(btn_row)
+        self._ok_btn = QPushButton("Apply average")
+        self._ok_btn.setProperty("class", "accent")
+        self._ok_btn.clicked.connect(self.accept)
+        for button in (cancel, self._ok_btn):
+            button.setMinimumHeight(34)
+            actions.addWidget(button)
+        root.addLayout(actions)
+        self._rebuild_pairs()
 
-        self._sync_add_note()
-        self._sync_strain_note()
-
-    # -- helpers --------------------------------------------------------
-
-    def _interval_text(self, a: int, b: int) -> str:
-        """Elapsed time across a pair, in whatever unit reads cleanly."""
-        dt = abs(b - a) / self._fps
-        if dt >= 1.0:
-            return f"{dt:.4g} s"
-        if dt >= 1e-3:
-            return f"{dt * 1e3:.4g} ms"
-        return f"{dt * 1e6:.4g} µs"
-
-    def _sync_add_note(self) -> None:
-        a, b = self._a_spin.value(), self._b_spin.value()
-        if a == b:
-            self._add_note.setText(
-                f"<span style='color:{C_WARNING}'>A pair needs two different frames.</span>")
-        else:
-            self._add_note.setText(
-                f"Δt = {self._interval_text(a, b)}  ·  spans {abs(b - a)} frame(s)")
-
-    def _sync_strain_note(self) -> None:
-        requested = self._strain_window.value()
-        minimum = self._grid_spacing
-        effective = max(requested, minimum)
-        points = 2 * (effective // self._grid_spacing) + 1
-        note = (f"Effective radius {effective} px · {points} nominal grid points "
-                "per axis. Temporal pairing and this spatial fit are both applied.")
-        if requested < minimum:
-            note += f" Values below {minimum} px are safely clamped."
-        self._strain_note.setText(note)
-
-    def _add(self, a0: int, b0: int) -> bool:
-        """Add one 0-based pair, normalised and de-duplicated."""
-        if a0 == b0:
-            return False
-        key = (min(a0, b0), max(a0, b0))
-        if key in self._pairs:
-            return False
-        self._pairs.append(key)
-        return True
-
-    def _add_pair(self) -> None:
-        a, b = self._a_spin.value() - 1, self._b_spin.value() - 1
-        if a == b:
-            QMessageBox.information(self, "strainX", "A pair needs two different frames.")
-            return
-        if not self._add(a, b):
-            QMessageBox.information(self, "strainX", "That pair is already in the list.")
-            return
-        self._sequence_mode = "custom"
-        self._refresh_list()
-
-    def _add_bulk(self, overlap: bool) -> None:
-        lo = self._bulk_from.value() - 1
-        hi = self._bulk_to.value() - 1
+    def _rebuild_pairs(self):
+        lo, end = self._bulk_from.value() - 1, self._bulk_to.value()
         span = self._bulk_span.value()
-        if hi <= lo:
-            QMessageBox.information(
-                self, "strainX", "The end frame must come after the start frame.")
-            return
-
-        # Sliding windows move by one displayed frame. Disjoint windows share
-        # only their boundary frame, so their *time intervals* do not overlap:
-        # 1→4 covers intervals 1→2, 2→3, 3→4 and the next begins at frame 4.
-        # The previous span/span*2 rule produced 1→4, 4→7 for "sequential" and
-        # 1→4, 7→10 for "non-overlapping", which both skipped requested starts.
-        stride = 1 if overlap else span
-        was_empty = not self._pairs
-        added = 0
-        start = lo
-        while start + span <= hi:
-            if self._add(start, start + span):
-                added += 1
-            start += stride
-
-        if added == 0:
-            QMessageBox.information(
-                self, "strainX",
-                "No new pairs. That range and span produced nothing that is not "
-            "already listed.")
-            return
-        self._sequence_mode = (
-            "sliding" if overlap else "non_overlapping") if was_empty else "custom"
-        self._refresh_list()
-
-    def _remove_selected(self) -> None:
-        rows = sorted((self._list.row(i) for i in self._list.selectedItems()), reverse=True)
-        for r in rows:
-            if 0 <= r < len(self._pairs):
-                del self._pairs[r]
-        self._sequence_mode = "custom"
-        self._refresh_list()
-
-    def _clear(self) -> None:
-        self._pairs.clear()
-        self._sequence_mode = "custom"
-        self._refresh_list()
-
-    def _refresh_list(self) -> None:
-        self._pairs.sort()
+        self._pairs = [(a, a + span - 1) for a in range(lo, end - span + 1, span)]
         self._list.clear()
-        for a, b in self._pairs:
-            it = QListWidgetItem(
-                f"  frame {a + 1}  →  frame {b + 1}      "
-                f"Δt = {self._interval_text(a, b)}")
-            self._list.addItem(it)
-
-        n = len(self._pairs)
-        if n == 0:
-            self._count_lbl.setText("No pairs selected")
-        else:
-            self._count_lbl.setText(
-                f"{n} timeline pair{'s' if n != 1 else ''}")
-        self._ok_btn.setEnabled(n > 0)
-
-    def _accept_if_valid(self) -> None:
+        for i, (a, b) in enumerate(self._pairs[:100], 1):
+            self._list.addItem(f"{i:03d}       Frames {a+1}–{b+1}")
+        if len(self._pairs) > 100:
+            self._list.addItem(f"{len(self._pairs)-100:,} more blocks")
+        duration = f"     {1000 * span / self._fps:.4g} ms per block" if self._fps > 0 else ""
+        self._count_lbl.setText(f"{len(self._pairs)} blocks{duration}     Strain radius {self._window} px")
+        warning = ""
         if not self._pairs:
-            QMessageBox.information(self, "strainX", "Add at least one frame pair.")
-            return
-        self.accept()
+            warning = "Select enough frames for at least one complete block."
+        elif self._pairs[-1][1] + 1 < end:
+            first = self._pairs[-1][1] + 2
+            warning = (f"Frame {end} excluded" if first == end else
+                       f"Frames {first}–{end} excluded") + " from the incomplete final block."
+        self._range_note.setText(warning)
+        self._range_note.setVisible(bool(warning))
+        self._ok_btn.setEnabled(bool(self._pairs))
 
-    # -- result ---------------------------------------------------------
-
-    def pairs(self) -> List[Tuple[int, int]]:
-        """Selected pairs as 0-based (a, b) frame indices."""
+    def pairs(self):
         return list(self._pairs)
 
-    def strain_window(self) -> int:
-        """Requested spatial half-window for pair-only strain recalculation."""
-        return int(self._strain_window.value())
+    def strain_window(self):
+        return self._window
 
-    def sequence_mode(self) -> str:
-        """How the current list was generated: bulk temporal or hand-picked."""
-        return self._sequence_mode
+    def sequence_mode(self):
+        return "frame_mean"

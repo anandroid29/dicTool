@@ -643,11 +643,11 @@ class ParametricResultsUITests(unittest.TestCase):
         # The line score must update with the hover coordinate, including a
         # missing probe; switching the option never replaces the surface.
         page._curve_noise_toggle.click()
-        self.assertEqual(page._curve_noise_toggle.text(), "Show noise graph")
+        self.assertEqual(page._curve_noise_toggle.text(), "Show residuals")
         self.assertTrue(page._noise_graph_area.isHidden())
         self.assertIs(page._plot_stack.currentWidget(), page._plot_3d)
         page._curve_noise_toggle.click()
-        self.assertEqual(page._curve_noise_toggle.text(), "Hide noise graph")
+        self.assertEqual(page._curve_noise_toggle.text(), "Hide residuals")
         self.assertFalse(page._noise_graph_area.isHidden())
         page._axis_y.setCurrentIndex(0)
         self.assertIs(page._plot_stack.currentWidget(), page._plot_canvas)
@@ -951,7 +951,7 @@ class ParametricResultsUITests(unittest.TestCase):
             sweep.precompute_temporal((1,), (2,))
             temporal_path = sweep._temporal_cache_path(sweep.cases[0])
             temporal_cached = temporal_path.is_file()
-            sweep._temporal_analysis = lambda _index: self.fail(
+            sweep._block_fields = lambda *args, **kwargs: self.fail(
                 "Resume should reuse the saved temporal result")
             sweep.precompute_temporal((1,), (2,))
             reloaded = ParametricSweep.from_hdf5(path)

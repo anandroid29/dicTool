@@ -120,16 +120,18 @@ class ParametricPlot3D(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor("#24282c"))
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+        painter.setPen(QPen(QColor("#3c4247"), 1))
+        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 3, 3)
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
         painter.setPen(QColor("#e6e8ea"))
-        painter.drawText(self.rect().adjusted(14, 8, -14, -8),
+        painter.drawText(self.rect().adjusted(12, 6, -240, -8),
                          Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
                          self._title)
         painter.setFont(QFont("Segoe UI", 8))
         painter.setPen(QColor("#8f9ba3"))
-        painter.drawText(self.rect().adjusted(14, 8, -14, -8),
+        painter.drawText(self.rect().adjusted(12, 7, -12, -8),
                          Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
-                         "Drag: rotate  ·  Wheel: zoom  ·  Right-drag: pan")
+                         "Drag: rotate · Wheel: zoom · Right-drag: pan · Dbl-click: reset")
         if not self._points:
             painter.setPen(QColor("#a2a8ad"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
@@ -252,7 +254,7 @@ class ParametricPlot3D(QWidget):
             baseline = max(metrics.height() + 6,
                            min(height - metrics.height() - 22, baseline))
             painter.drawText(QPointF(x, baseline), text)
-        painter.setFont(QFont("Segoe UI", 8))
+        painter.setFont(QFont("Consolas", 8))
         painter.setPen(QColor("#a2a8ad"))
         labels = (
             f"X: {minimum[0]:g}–{maximum[0]:g}",
@@ -265,3 +267,4 @@ class ParametricPlot3D(QWidget):
                                      -(width - (index + 1) * width // 3), -6),
                 Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
                 label)
+        painter.end()

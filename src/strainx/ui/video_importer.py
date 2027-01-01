@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 
 from strainx.core.units import Calibration, LENGTH_UNIT_ORDER
+from strainx.ui.theme import WARNING_STYLE
 
 # Defer CV2 import to prevent UI freeze on startup
 if TYPE_CHECKING:
@@ -247,18 +248,6 @@ class VideoImporterDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(12)
 
-        # ── Title ──────────────────────────────────────────────────────
-        title = QLabel("Import video frames")
-        title.setStyleSheet("color:#e6e8ea; font-size:15px; font-weight:700;")
-        root.addWidget(title)
-
-        sub = QLabel("Extract frames from a video file for use as DIC images.")
-        sub.setStyleSheet(_LABEL_DIM)
-        sub.setWordWrap(True)
-        sub.hide()
-
-        root.addWidget(self._separator())
-
         # ── Video file ─────────────────────────────────────────────────
         vgrp = QGroupBox("Video file")
         vlay = QVBoxLayout(vgrp)
@@ -403,6 +392,7 @@ class VideoImporterDialog(QDialog):
         rgrid.addWidget(self._step_spin, 1, 1)
 
         self._count_lbl = QLabel("— frames")
+        self._count_lbl.setWordWrap(True)
         self._count_lbl.setStyleSheet(_LABEL_DIM)
         rgrid.addWidget(self._count_lbl, 1, 2, 1, 2)
 
@@ -487,6 +477,8 @@ class VideoImporterDialog(QDialog):
         self._extract_btn.clicked.connect(self._start_extraction)
         btn_row.addWidget(self._extract_btn)
 
+        for button in (self._cancel_btn, self._extract_btn):
+            button.setMinimumHeight(34)
         outer.addLayout(btn_row)
 
     def _separator(self) -> QFrame:
@@ -588,7 +580,7 @@ class VideoImporterDialog(QDialog):
 
         if e < s:
             self._count_lbl.setText("Invalid range: end is before start")
-            self._count_lbl.setStyleSheet("color:#bf6259; font-size:11px;")  # Red warning
+            self._count_lbl.setStyleSheet(WARNING_STYLE)
             self._ref_spin.setMaximum(0)
             if hasattr(self, '_extract_btn'):
                 self._extract_btn.setEnabled(False)

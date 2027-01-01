@@ -80,7 +80,8 @@ class FieldFamilySelector(QWidget):
         layout.setSpacing(6)
         self.category_combo = QComboBox()
         self.category_combo.addItems(self.groups)
-        self.category_combo.setFixedWidth(132)
+        self.category_combo.setFixedWidth(124)
+        self.category_combo.setFixedHeight(28)
         self.category_combo.setToolTip("Which family of results to display.")
         layout.addWidget(self.category_combo)
 
@@ -91,6 +92,8 @@ class FieldFamilySelector(QWidget):
             button.setMinimumSize(34, 30)
             button.setToolTip(f"{label} ({unit})" if unit else label)
             button.setCheckable(True)
+            button.setFixedHeight(28)
+            button.setMinimumWidth(36)
             button.clicked.connect(lambda _checked, name=key: self.set_field(name))
             layout.addWidget(button)
             self.buttons[key] = button
@@ -122,14 +125,15 @@ class FieldFamilySelector(QWidget):
             self.category_combo.blockSignals(False)
         visible = set(self.groups.get(group, []))
         active = (
-            f"QToolButton{{background:{C_ACCENT};color:#fff;border:none;"
-            "border-radius:3px;font-size:10px;font-weight:700;padding:3px 8px;}"
+            f"QToolButton{{background:{C_ACCENT};color:#fff;"
+            f"border:1px solid {C_ACCENT};border-radius:3px;"
+            "font-size:11px;font-weight:700;padding:0 9px;}"
         )
         inactive = (
             f"QToolButton{{background:{C_RAISED};color:{C_TEXT2};"
-            f"border:1px solid {C_BORDER};border-radius:3px;font-size:10px;"
-            f"padding:3px 8px;}}QToolButton:hover{{background:{C_BORDER};"
-            f"color:{C_TEXT};}}"
+            f"border:1px solid {C_BORDER};border-radius:3px;font-size:11px;"
+            f"padding:0 9px;}}QToolButton:hover{{background:{C_BORDER};"
+            f"border-color:{C_ACCENT};color:{C_TEXT};}}"
         )
         for key, button in self.buttons.items():
             button.setVisible(key in visible)
