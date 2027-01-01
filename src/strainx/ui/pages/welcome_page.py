@@ -4,6 +4,7 @@ welcome_page.py — Step 1: Import video or images
 from __future__ import annotations
 import os
 import json
+import re
 from typing import TYPE_CHECKING, Optional
 import numpy as np
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QObject, QThread
@@ -99,79 +100,6 @@ class _HDF5LoadWorker(QObject):
             self.failed.emit(str(exc))
 
 
-class _ImportCard(QFrame):
-    clicked = pyqtSignal()
-
-    def __init__(self, source_type: str, title: str, subtitle: str,
-                 action: str, parent=None):
-        super().__init__(parent)
-        self.setObjectName("importCard")
-        self.setFrameShape(QFrame.Shape.Box)
-        self.setMinimumSize(230, 176)
-        self.setMaximumWidth(310)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._normal_style = (
-            f"QFrame#importCard {{ background:{C_CARD}; border:1px solid {C_BORDER}; "
-            f"border-radius:3px; }}"
-        )
-        self._hover_style = (
-            f"QFrame#importCard {{ background:#31353a; border:1px solid {C_ACCENT}; "
-            f"border-radius:3px; }}"
-        )
-        self.setStyleSheet(self._normal_style)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 18)
-        lay.setSpacing(9)
-
-        source = QLabel(source_type.upper())
-        source.setStyleSheet(f"color:{C_TEXT2}; font-size:10px;")
-        lay.addWidget(source)
-        t = QLabel(title)
-        t.setStyleSheet(
-            f"color:{C_TEXT}; font-size:17px; font-weight:700; "
-            "background:transparent; border:none;")
-        lay.addWidget(t)
-
-        s = QLabel(subtitle)
-        s.setStyleSheet(
-            f"color:{C_TEXT2}; font-size:11px; line-height:1.35; "
-            "background:transparent; border:none;")
-        s.setWordWrap(True)
-        lay.addWidget(s)
-
-        lay.addStretch()
-        action_label = QLabel(action.upper())
-        action_label.setStyleSheet(
-            f"color:{C_ACCENT}; font-size:10px; font-weight:700; "
-            "letter-spacing:0.8px; background:transparent; border:none;")
-        lay.addWidget(action_label)
-
-    def enterEvent(self, e):
-        self.setStyleSheet(self._hover_style)
-        super().enterEvent(e)
-
-    def leaveEvent(self, e):
-        self.setStyleSheet(self._normal_style)
-        super().leaveEvent(e)
-
-    def mousePressEvent(self, event):
-        self._pressed = event.button() == Qt.MouseButton.LeftButton
-        if self._pressed:
-            event.accept()
-
-    def mouseReleaseEvent(self, event):
-        activate = (getattr(self, "_pressed", False) and
-                    event.button() == Qt.MouseButton.LeftButton and
-                    self.rect().contains(event.position().toPoint()))
-        self._pressed = False
-        if activate and getattr(self, "_enabled", True):
-            self.clicked.emit()
-
-
-# Compatibility name retained for integrations that imported the old dialog.
 ImageLoadSettingsDialog = ImageSequenceImporterDialog
 
 
@@ -198,109 +126,58 @@ class WelcomePage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         self.setObjectName("welcomePage")
-        self.setStyleSheet(
-            f"QWidget#welcomePage{{background:{C_BG};}}"
-            "QWidget#welcomePage QLabel{background:transparent;}"
-        )
-
-        hero = QWidget()
-        hero.setObjectName("welcomeHero")
-        hero.setStyleSheet(
-            f"QWidget#welcomeHero {{ background:{C_SURFACE}; }} "
-            "QWidget#welcomeHero QLabel { background:transparent; }")
-        hero_lay = QVBoxLayout(hero)
-        hero_lay.setContentsMargins(64, 30, 64, 28)
-        hero_lay.setSpacing(8)
-
-        logo = QLabel("CutCorr")
-        logo.setStyleSheet(
-            f"color:{C_TEXT}; font-size:30px; font-weight:750;"
-        )
-        hero_lay.addWidget(logo)
-
-        root.addWidget(hero)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
-        root.addWidget(sep)
-
-        body = QWidget()
-        body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(64, 28, 64, 28)
-        body_lay.setSpacing(18)
-
-        section_title = QLabel("Choose a data source")
-        section_title.setStyleSheet(
-            f"color:{C_TEXT}; font-size:18px; font-weight:700;")
-        body_lay.addWidget(section_title)
-        cards_row = QHBoxLayout()
-        cards_row.setSpacing(16)
-
-        self._card_video = _ImportCard(
-            "Recording", "Import video",
-            "Select an MP4, AVI, MOV, or MKV recording and extract the frames "
-            "needed for analysis.", "Select video"
-        )
-        self._card_video.clicked.connect(self._import_video)
-        cards_row.addWidget(self._card_video)
-
-        self._card_images = _ImportCard(
-            "Sequence", "Load image folder",
-            "Use an existing PNG, TIFF, JPEG, or BMP sequence with explicit "
-            "frame-rate and scale settings.", "Select folder"
-        )
-        self._card_images.clicked.connect(self._load_images)
-        cards_row.addWidget(self._card_images)
-
-        self._card_hdf5 = _ImportCard(
-            "Session", "Resume analysis",
-            "Open a saved HDF5 result set and return directly to inspection "
-            "and export.", "Open HDF5"
-        )
-        self._card_hdf5.clicked.connect(self._load_hdf5)
-        cards_row.addWidget(self._card_hdf5)
-
-        body_lay.addLayout(cards_row)
-
+        self.setStyleSheet(f"QWidget#welcomePage{{background:{C_BG};}}")
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        rail = QWidget()
+        rail.setFixedWidth(318)
+        rail.setObjectName("sourceRail")
+        rail.setStyleSheet(f"#sourceRail{{background:{C_SURFACE};border-right:1px solid {C_BORDER};}}")
+        form = QVBoxLayout(rail)
+        form.setContentsMargins(20, 24, 20, 16)
+        form.setSpacing(8)
+        self._mode_badge = QLabel()
+        self._mode_badge.setStyleSheet(f"color:{C_TEXT};font-size:16px;font-weight:600;background:transparent")
+        form.addWidget(self._mode_badge)
+        form.addSpacing(14)
+        for title, callback in (("Open video…", self._import_video),
+                                ("Open image sequence…", self._load_images)):
+            action = QPushButton(title)
+            action.setFixedHeight(33)
+            action.clicked.connect(callback)
+            form.addWidget(action)
+        form.addSpacing(18)
         self._status_box = QFrame()
-        self._status_box.setObjectName("welcomeStatusBox")
-        self._status_box.setMinimumHeight(96)
-        self._status_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._status_box.setStyleSheet(
-            "QFrame#welcomeStatusBox{background:#0f2035;"
-            "border:1px solid #245079;border-radius:3px;}"
-        )
-        self._status_box.setVisible(False)
-        status_lay = QVBoxLayout(self._status_box)
-        status_lay.setContentsMargins(20, 14, 20, 14)
-        status_lay.setSpacing(5)
-
-        status_title = QLabel("DATASET READY")
-        status_title.setStyleSheet(
-            "color:#74a6c9; font-size:9px; font-weight:700; "
-            "letter-spacing:1px; background:transparent; border:none;")
-        status_lay.addWidget(status_title)
-
-        self._status_ref = QLabel("")
-        self._status_ref.setStyleSheet(
-            f"color:{C_TEXT}; font-size:12px; background:transparent; border:none;")
-        status_lay.addWidget(self._status_ref)
-
-        self._status_def = QLabel("")
-        self._status_def.setStyleSheet(
-            f"color:{C_TEXT}; font-size:12px; background:transparent; border:none;")
-        status_lay.addWidget(self._status_def)
-
-        self._status_fps = QLabel("")
-        self._status_fps.setStyleSheet(
-            f"color:{C_TEXT2}; font-size:11px; background:transparent; border:none;")
-        status_lay.addWidget(self._status_fps)
-
-        body_lay.addWidget(self._status_box)
-        body_lay.addStretch()
-
-        root.addWidget(body, 1)
+        info = QVBoxLayout(self._status_box)
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(4)
+        for title, attr in (("Reference", "_status_ref"), ("Deformed frames", "_status_def"),
+                            ("Frame rate", "_status_fps"), ("Scale", "_scale")):
+            caption = QLabel(title)
+            caption.setStyleSheet(f"background:transparent;color:{C_TEXT2};font-size:11px")
+            info.addWidget(caption)
+            value = QLabel()
+            value.setWordWrap(True)
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            value.setStyleSheet(f"background:transparent;color:{C_TEXT};font-size:13px;padding-bottom:10px")
+            setattr(self, attr, value)
+            info.addWidget(value)
+        self._status_box.hide()
+        form.addWidget(self._status_box)
+        form.addStretch()
+        resume = QPushButton("Open HDF5…")
+        resume.clicked.connect(self._load_hdf5)
+        form.addWidget(resume)
+        body.addWidget(rail)
+        self._preview = QLabel("No image selected")
+        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._preview.setStyleSheet(f"color:{C_TEXT2};background:{C_BG};font-size:13px")
+        self._reference = None
+        body.addWidget(self._preview, 1)
+        root.addLayout(body, 1)
 
         footer = QWidget()
         footer.setObjectName("welcomeFooter")
@@ -308,9 +185,8 @@ class WelcomePage(QWidget):
             f"QWidget#welcomeFooter{{background:{C_SURFACE};"
             f"border-top:1px solid {C_BORDER};}}")
         footer_lay = QHBoxLayout(footer)
-        footer_lay.setContentsMargins(60, 14, 60, 14)
+        footer_lay.setContentsMargins(20, 10, 20, 10)
         modes = QPushButton("Analysis modes")
-        modes.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack))
         go_modes = getattr(self._wizard, "go_modes", None)
         if callable(go_modes):
             modes.clicked.connect(go_modes)
@@ -404,8 +280,11 @@ class WelcomePage(QWidget):
                 ext = os.path.splitext(f)[1].lower()
                 full_path = os.path.join(folder, f)
 
-                # Logic: If it contains 'roi' in name and is an image, auto-select it
-                if "roi" in f.lower() and ext in valid_exts:
+                # Match 'roi' as a standalone token so frames like 'android_01.png'
+                # or 'centroid_02.png' are not mistaken for an ROI mask.
+                stem = os.path.splitext(f)[0].lower()
+                if (ext in valid_exts and
+                        re.search(r"(?:^|[^a-z0-9])roi(?:$|[^a-z0-9])", stem)):
                     roi_auto_path = full_path
                 elif ext in valid_exts:
                     img_files.append(full_path)
@@ -583,19 +462,69 @@ class WelcomePage(QWidget):
         self._hdf5_worker = None
         self._hdf5_thread = None
 
-    def _update_status(self, ref: str, defs: list, fps: float) -> None:
-        self._status_ref.setText(f"Reference: {os.path.basename(ref)}")
-        self._status_ref.setStyleSheet(
-            f"color:{C_SUCCESS}; font-size:12px; background:transparent; border:none;")
-        self._status_def.setText(f"{len(defs)} deformed frame{'s' if len(defs)!=1 else ''} loaded")
-        self._status_def.setStyleSheet(
-            f"color:{C_SUCCESS}; font-size:12px; background:transparent; border:none;")
-        if fps > 1.0:
-            time_text = (f"Effective sample rate: {fps:.2f} fps  ·  "
-                         f"Δt = {1000/fps:.1f} ms per frame")
+    def on_enter(self) -> None:
+        mode = getattr(self._wizard, "analysis_mode", None)
+        if mode == "parametric":
+            self._mode_badge.setText("Parameter sweep")
+            self._mode_badge.setVisible(True)
+        elif mode == "single":
+            self._mode_badge.setText("Single analysis")
+            self._mode_badge.setVisible(True)
         else:
-            time_text = "No frame-rate metadata. Strain rate will use \u0394t = 1 s"
-        scale_text = self._wizard.analysis.calibration.describe()
-        self._status_fps.setText(f"   {time_text}  ·  {scale_text}")
-        self._status_box.setVisible(True)
-        self._next_btn.setEnabled(len(defs) > 0)
+            self._mode_badge.setVisible(False)
+        analysis = self._wizard.analysis
+        if analysis.ref_path and analysis.def_paths:
+            self._update_status(analysis.ref_path, analysis.def_paths, analysis.fps)
+        else:
+            self._reference = None
+            self._fit_reference()
+            self._status_box.setVisible(False)
+            self._next_btn.setEnabled(False)
+
+    def reset_page(self) -> None:
+        """Clear imported-dataset visuals when a new session begins."""
+        self._reference = None
+        self._preview.setText("No image selected")
+        self._status_ref.setText("")
+        self._status_def.setText("")
+        self._status_fps.setText("")
+        self._status_box.setVisible(False)
+        self._next_btn.setEnabled(False)
+        self._mode_badge.setVisible(False)
+
+    def shutdown(self) -> None:
+        thread = self._hdf5_thread
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            thread.wait(2000)
+
+    def _update_status(self, ref: str, defs: list, fps: float) -> None:
+        from PyQt6.QtGui import QImage, QPixmap
+        self._status_ref.setText(os.path.basename(ref))
+        self._status_ref.setToolTip(ref)
+        self._status_def.setText(f"{len(defs):,}")
+        self._status_fps.setText(f"{fps:g} fps    {1000/fps:.3g} ms" if fps > 0 else "Unspecified")
+        self._scale.setText(self._wizard.analysis.calibration.describe())
+        self._status_box.show()
+        self._next_btn.setEnabled(bool(defs))
+        image = getattr(self._wizard.analysis, "_ref_image", None)
+        self._reference = None
+        if image is not None and image.ndim == 2:
+            pixels = np.ascontiguousarray(np.clip(image * 255, 0, 255), dtype=np.uint8)
+            h, w = pixels.shape
+            self._reference = QPixmap.fromImage(QImage(
+                pixels.data, w, h, pixels.strides[0], QImage.Format.Format_Grayscale8))
+        self._fit_reference()
+
+    def _fit_reference(self):
+        if self._reference is None:
+            self._preview.setText("No image selected")
+        else:
+            self._preview.setPixmap(self._reference.scaled(
+                self._preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_reference"):
+            self._fit_reference()

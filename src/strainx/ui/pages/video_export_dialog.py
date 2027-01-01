@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
 from strainx.ui.render import PanelSpec, RangeSpec, BACKGROUND_CHOICES
 from strainx.ui.video_export import ExportSpec, CODECS
 
-from strainx.ui.theme import C_BORDER, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
+from strainx.ui.theme import WARNING_STYLE, C_BORDER, C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3
 
 
 if TYPE_CHECKING:
@@ -112,7 +112,7 @@ class _PanelEditor(QWidget):
         # --- colour mapping -------------------------------------------------
         self.colour_hdr = QLabel("COLOUR")
         self.colour_hdr.setStyleSheet(
-            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
+            f"color:{C_TEXT3}; font-size:11px; font-weight:700; letter-spacing:0.3px;")
         lay.addWidget(self.colour_hdr, 4, 0, 1, 4)
 
         self.lbl_field = QLabel("Field")
@@ -204,6 +204,8 @@ class _PanelEditor(QWidget):
             w.setVisible(is_field)
         # vmin/vmax exist only for an explicit manual range.
         self.rng_row.setVisible(manual)
+        self.lbl_sequence.setVisible(is_field and self.result_sequence.count() > 1)
+        self.result_sequence.setVisible(is_field and self.result_sequence.count() > 1)
 
         # Anything that draws pixels needs a background and can be captioned.
         self.lbl_bg.setVisible(draws)
@@ -248,7 +250,8 @@ class VideoExportDialog(QDialog):
                  temporal_n_frames: int = 0,
                  default_sequence: str = "standard"):
         super().__init__(parent)
-        self.setWindowTitle("Export video")
+        self.setWindowTitle("Export video or image sequence")
+        self.resize(840, 610)
         self.setMinimumWidth(760)
         self._fields = fields
         self._cmaps = cmaps
@@ -263,9 +266,12 @@ class VideoExportDialog(QDialog):
 
         root = QVBoxLayout(self)
 
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
         # -- layout / output ------------------------------------------------
         gb = QGroupBox("Layout and output")
         gl = QGridLayout(gb)
+        gl.setSpacing(10)
 
         gl.addWidget(QLabel("Rows"), 0, 0)
         self.rows = QSpinBox(); self.rows.setRange(1, 4); self.rows.setValue(1)
@@ -309,15 +315,20 @@ class VideoExportDialog(QDialog):
         root.addWidget(gb)
 
         # -- panels ---------------------------------------------------------
+        self._panel_select = QComboBox()
+        self._panel_select.setAccessibleName("Output panel")
+        self._panel_select.currentIndexChanged.connect(self._show_panel)
+        root.addWidget(self._panel_select)
         self._panel_host = QWidget()
         self._panel_lay = QVBoxLayout(self._panel_host)
         self._panel_lay.setContentsMargins(0, 0, 0, 0)
-        self._panel_lay.setSpacing(6)
+        self._panel_lay.setSpacing(0)
+        self._panel_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self._panel_host)
-        scroll.setMinimumHeight(300)
+        scroll.setMinimumHeight(180)
         root.addWidget(scroll, 1)
 
         self._hint = QLabel("")
@@ -328,6 +339,7 @@ class VideoExportDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                               QDialogButtonBox.StandardButton.Cancel)
         bb.button(QDialogButtonBox.StandardButton.Ok).setText("Export…")
+        self.first.valueChanged.connect(self.last.setMinimum)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         root.addWidget(bb)
@@ -344,8 +356,11 @@ class VideoExportDialog(QDialog):
             for e in self._editors) else "standard"
         count = self._sequence_counts.get(key, 1)
         count = max(1, int(count))
+        if getattr(self, "_active_sequence", None) == key:
+            return
+        self._active_sequence = key
         self.first.setRange(1, count)
-        self.last.setRange(1, count)
+        self.last.setRange(self.first.value(), count)
         self.first.setValue(min(self.first.value(), count))
         self.last.setValue(count)
 
@@ -353,20 +368,19 @@ class VideoExportDialog(QDialog):
         seq = CODECS.get(self.codec.currentText(), (None, None))[1] is None
         transparent = any(e.background.currentText() == "Transparent"
                           for e in self._editors)
-        msgs = []
-        if transparent and not seq:
-            msgs.append("⚠  A transparent background cannot be stored in a video "
-                        "file; it will come out black. Choose the PNG image "
-                        "sequence' to keep real transparency.")
-        if seq:
-            msgs.append("Frames are written as numbered PNGs into a folder next "
-                        "to the filename you choose.")
-        self._hint.setText("  ".join(msgs))
+        self._hint.setStyleSheet(WARNING_STYLE)
+        self._hint.setText("Video replaces transparency with black. Select PNG to preserve it.")
+        self._hint.setVisible(transparent and not seq)
+
+    def _show_panel(self, index):
+        for i, editor in enumerate(self._editors):
+            editor.setVisible(i == index)
 
     def _rebuild_panels(self, *_):
         want = self.rows.value() * self.cols.value()
         while len(self._editors) > want:
             e = self._editors.pop()
+            e.hide()
             self._panel_lay.removeWidget(e)
             e.deleteLater()
         while len(self._editors) < want:
@@ -387,9 +401,16 @@ class VideoExportDialog(QDialog):
                 self._sync_sequence_range)
             self._editors.append(e)
             self._panel_lay.addWidget(e)
-            sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-            sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px;")
-            self._panel_lay.addWidget(sep)
+        current = max(0, min(want - 1, self._panel_select.currentIndex()))
+        self._panel_select.blockSignals(True)
+        self._panel_select.clear()
+        for i in range(want):
+            row, col = divmod(i, self.cols.value())
+            self._panel_select.addItem(f"Panel {i+1}    Row {row+1}, column {col+1}")
+        self._panel_select.setCurrentIndex(current)
+        self._panel_select.blockSignals(False)
+        self._panel_select.setVisible(want > 1)
+        self._show_panel(current)
         self._update_hint()
         self._sync_sequence_range()
 

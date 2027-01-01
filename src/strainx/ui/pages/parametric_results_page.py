@@ -13,7 +13,7 @@ from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QPushButton, QRadioButton, QScrollArea,
+    QMenu, QMessageBox, QPushButton, QRadioButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget, QSplitter,
     QStackedWidget, QProgressDialog, QLineEdit,
 )
@@ -109,7 +109,7 @@ class _ComparisonPanel(QFrame):
         self.stats = QLabel()
         self.stats.setWordWrap(True)
         self.stats.setStyleSheet(
-            f"color:{C_TEXT2};font-size:9px;background:transparent;border:none;"
+            f"color:{C_TEXT2};font-size:11px;background:transparent;border:none;"
             "font-family:'Cascadia Mono','Consolas',monospace;")
         layout.addWidget(self.stats)
 
@@ -266,34 +266,37 @@ class ParametricResultsPage(QWidget):
             f"QWidget#parametricTopBar{{background:{C_SURFACE};"
             f"border-bottom:1px solid {C_BORDER};}}")
         rows = QVBoxLayout(top)
-        rows.setContentsMargins(14, 5, 14, 5)
-        rows.setSpacing(4)
-        select_row, display_row = QHBoxLayout(), QHBoxLayout()
+        rows.setContentsMargins(16, 8, 16, 8)
+        rows.setSpacing(8)
+        select_row = QHBoxLayout()
         select_row.setSpacing(8)
-        display_row.setSpacing(8)
         rows.addLayout(select_row)
-        separator = QFrame()
-        separator.setFrameShape(QFrame.Shape.HLine)
-        separator.setStyleSheet(f"background:{C_BORDER};max-height:1px;border:none;")
-        rows.addWidget(separator)
-        rows.addLayout(display_row)
+        display = QWidget()
+        display_row = QHBoxLayout(display)
+        display_row.setContentsMargins(0, 0, 0, 0)
+        display_row.setSpacing(8)
+        rows.addWidget(display)
+        display.hide()
 
-        home = QPushButton("← New session")
-        home.setFixedWidth(120)
-        home.clicked.connect(self._wizard.new_session)
+        home = QPushButton("Session")
+        menu = QMenu(home)
+        menu.addAction("Add HDF5…", self._add_hdf5)
+        menu.addSeparator()
+        menu.addAction("New session…", self._wizard.new_session)
+        home.setMenu(menu)
         select_row.addWidget(home)
-        add = QPushButton("+ Add HDF5")
-        add.clicked.connect(self._add_hdf5)
-        select_row.addWidget(add)
+        select_row.addSpacing(8)
+        summary_row = QHBoxLayout()
+        summary_row.setSpacing(8)
+        rows.addLayout(summary_row)
         self._sidebar_toggle = QPushButton("Hide parameters")
         self._sidebar_toggle.setCheckable(True)
         self._sidebar_toggle.toggled.connect(self._set_sidebar_collapsed)
-        select_row.addWidget(self._sidebar_toggle)
+        summary_row.addWidget(self._sidebar_toggle)
         self._plot_toggle = QPushButton("Hide graph")
         self._plot_toggle.setCheckable(True)
         self._plot_toggle.toggled.connect(self._set_plot_collapsed)
-        select_row.addWidget(self._plot_toggle)
-        select_row.addSpacing(10)
+        summary_row.addWidget(self._plot_toggle)
         self._field_selector = FieldFamilySelector(
             PARAMETRIC_FIELDS, PARAMETRIC_FIELD_GROUPS, "u")
         self._field_selector.field_changed.connect(self._field_changed)
@@ -301,46 +304,55 @@ class ParametricResultsPage(QWidget):
         self._cat_combo = self._field_selector.category_combo
         self._field_btns = self._field_selector.buttons
 
-        select_row.addWidget(QLabel("Columns:"))
+        select_row.addStretch()
+        cols_lbl = QLabel("Cols:")
+        cols_lbl.setStyleSheet(f"color:{C_TEXT2};font-size:11px;background:transparent;")
+        select_row.addWidget(cols_lbl)
         self._columns = QSpinBox()
-        self._columns.setFixedWidth(58)
         self._columns.setRange(1, 6)
         self._columns.setValue(2)
+        self._columns.setFixedWidth(54)
         self._columns.setKeyboardTracking(False)
         self._columns.setToolTip(
             "Columns per page. Drag a vertical divider between cards to resize them.")
         self._columns.valueChanged.connect(self._queue_grid_shape_change)
         select_row.addWidget(self._columns)
-        select_row.addWidget(QLabel("Rows:"))
+        rows_lbl = QLabel("Rows:")
+        rows_lbl.setStyleSheet(f"color:{C_TEXT2};font-size:11px;background:transparent;")
+        select_row.addWidget(rows_lbl)
         self._rows = QSpinBox()
-        self._rows.setFixedWidth(58)
         self._rows.setRange(1, 6)
         self._rows.setValue(3)
+        self._rows.setFixedWidth(54)
         self._rows.setKeyboardTracking(False)
         self._rows.setToolTip(
             "Rows per page. Drag a horizontal divider between rows to resize them.")
         self._rows.valueChanged.connect(self._queue_grid_shape_change)
         select_row.addWidget(self._rows)
         self._fit_all_button = QPushButton("Fit all")
+        self._fit_all_button.setFixedHeight(28)
         self._fit_all_button.setToolTip("Centre and fit every visible panel.")
         self._fit_all_button.clicked.connect(self._fit_all)
         select_row.addWidget(self._fit_all_button)
         self._page_back = QPushButton("‹")
-        self._page_back.setMinimumWidth(34)
+        self._page_back.setFixedSize(32, 32)
+        self._page_back.setAccessibleName("Previous page")
         self._page_back.clicked.connect(lambda: self._change_page(-1))
         select_row.addWidget(self._page_back)
-        self._page_text = QLabel("Page 1 / 1")
+        self._page_text = QLabel("1 / 1")
+        self._page_text.setStyleSheet(
+            f"color:{C_TEXT2};font-size:11px;font-family:'Cascadia Mono','Consolas',monospace;")
         select_row.addWidget(self._page_text)
         self._page_forward = QPushButton("›")
-        self._page_forward.setMinimumWidth(34)
+        self._page_forward.setFixedSize(32, 32)
+        self._page_forward.setAccessibleName("Next page")
         self._page_forward.clicked.connect(lambda: self._change_page(1))
         select_row.addWidget(self._page_forward)
-        select_row.addStretch()
         self._summary = QLabel()
         self._summary.setStyleSheet(f"color:{C_TEXT2};font-size:10px;")
         self._summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._summary.setMinimumWidth(100)
-        rows.addWidget(self._summary)
+        summary_row.addWidget(self._summary, 1)
 
         display_row.addWidget(QLabel("Colormap:"))
         self._cmap = QComboBox()
@@ -370,12 +382,14 @@ class ParametricResultsPage(QWidget):
             box.setRange(-1e12, 1e12)
             box.setFixedWidth(96)
             box.setEnabled(False)
+            box.hide()
             box.setKeyboardTracking(False)
             box.valueChanged.connect(self.refresh)
             display_row.addWidget(box)
         self._fit_range = QPushButton("Fit range")
         self._fit_range.setFixedWidth(72)
         self._fit_range.setEnabled(False)
+        self._fit_range.hide()
         self._fit_range.setToolTip("Use this frame's shared limits as a fixed range.")
         self._fit_range.clicked.connect(self._fit_current_range)
         display_row.addWidget(self._fit_range)
@@ -401,9 +415,17 @@ class ParametricResultsPage(QWidget):
         self._flag_clipped.stateChanged.connect(self.refresh)
         display_row.addWidget(self._flag_clipped)
         display_row.addStretch()
-        export_grid = QPushButton("Export visible page…")
+        self._display_btn = QPushButton("Display")
+        self._display_btn.setCheckable(True)
+        self._display_btn.toggled.connect(display.setVisible)
+        select_row.addSpacing(8)
+        select_row.addWidget(self._display_btn)
+        export_grid = QPushButton("Export…")
+        export_grid.setToolTip("Save the visible comparison page")
         export_grid.clicked.connect(self._export_grid)
-        display_row.addWidget(export_grid)
+        select_row.addWidget(export_grid)
+        for control in (home, self._display_btn, export_grid):
+            control.setFixedSize(108, 32)
         root.addWidget(top)
 
         body = QWidget()
@@ -412,16 +434,32 @@ class ParametricResultsPage(QWidget):
         body_layout.setSpacing(0)
         self._sidebar = QWidget()
         self._sidebar.setObjectName("parametricSidebar")
-        self._sidebar.setFixedWidth(245)
+        self._sidebar.setFixedWidth(256)
         self._sidebar.setStyleSheet(
             f"QWidget#parametricSidebar{{background:{C_SURFACE};"
             f"border-right:1px solid {C_BORDER};}}")
-        side = QVBoxLayout(self._sidebar)
-        side.setContentsMargins(10, 9, 10, 9)
-        side.setSpacing(4)
+        sidebar_outer = QVBoxLayout(self._sidebar)
+        sidebar_outer.setContentsMargins(0, 0, 0, 0)
+        sidebar_outer.setSpacing(0)
+        side_scroll = QScrollArea()
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        side_scroll.setStyleSheet(f"QScrollArea{{background:{C_SURFACE};border:none;}}")
+        side_content = QWidget()
+        side_content.setObjectName("parametricSidebarContent")
+        side_content.setStyleSheet(
+            f"QWidget#parametricSidebarContent{{background:{C_SURFACE};}}"
+            "QWidget#parametricSidebarContent QLabel{background:transparent;}")
+        side = QVBoxLayout(side_content)
+        side.setContentsMargins(10, 10, 10, 10)
+        side.setSpacing(8)
+        side_scroll.setWidget(side_content)
+        sidebar_outer.addWidget(side_scroll, 1)
         title = QLabel("PARAMETERS TO VARY")
         title.setStyleSheet(
-            f"color:{C_TEXT3};font-size:9px;font-weight:700;letter-spacing:1px;")
+            f"color:{C_TEXT3};font-size:11px;font-weight:700;letter-spacing:1px;")
         self._quality = QPushButton("Quality report")
         self._quality.clicked.connect(self._quality_report)
         side.addWidget(self._quality)
@@ -455,7 +493,7 @@ class ParametricResultsPage(QWidget):
         side.addSpacing(3)
         fixed_heading = QLabel("FIXED VARIABLES")
         fixed_heading.setStyleSheet(
-            f"color:{C_TEXT3};font-size:9px;font-weight:700;"
+            f"color:{C_TEXT3};font-size:11px;font-weight:700;"
             "letter-spacing:1px;border:none;")
         side.addWidget(fixed_heading)
         self._fixed = {}
@@ -493,13 +531,13 @@ class ParametricResultsPage(QWidget):
         self._summary_mode.currentIndexChanged.connect(
             lambda *_: self._update_plot(self._loaded, self._selected()))
         side.addStretch(1)
-        self._cache_note = QLabel(
-            "Temporal results are saved when viewed.")
+        self._cache_note = QLabel()
+        self._cache_note.hide()
         self._cache_note.setWordWrap(True)
         self._cache_note.setSizePolicy(QSizePolicy.Policy.Preferred,
                                        QSizePolicy.Policy.Fixed)
         self._cache_note.setStyleSheet(
-            f"color:{C_TEXT2};font-size:9px;"
+            f"color:{C_TEXT2};font-size:11px;"
             "background:transparent;border:none;")
         side.addWidget(self._cache_note)
         body_layout.addWidget(self._sidebar)
@@ -525,7 +563,7 @@ class ParametricResultsPage(QWidget):
         self._scroll.setWidget(self._grid_host)
         self._splitter = QSplitter(Qt.Orientation.Vertical)
         self._splitter.addWidget(self._scroll)
-        self._plot_figure = Figure(figsize=(7, 2.2))
+        self._plot_figure = Figure(figsize=(7, 2.2), facecolor=C_CARD)
         self._plot_figure.subplots_adjust(
             left=0.11, right=0.86, bottom=0.22, top=0.88)
         self._plot_canvas = FigureCanvasQTAgg(self._plot_figure)
@@ -546,42 +584,52 @@ class ParametricResultsPage(QWidget):
         graph_controls = QHBoxLayout()
         graph_controls.addWidget(QLabel("Graph metric:"))
         graph_controls.addWidget(self._summary_mode)
-        self._curve_noise_toggle = QPushButton("Hide noise graph")
+        self._curve_noise_toggle = QPushButton("Hide residuals")
         self._curve_noise_toggle.setCheckable(True)
         self._curve_noise_toggle.setChecked(True)
+        self._curve_noise_toggle.setFixedHeight(26)
         self._curve_noise_toggle.setToolTip(
-            "RMS deviation of plotted readings from interpolation between their "
-            "immediate neighbours, divided by the absolute mean reading of "
-            "that line and multiplied by 100. Each "
-            "fixed-X and fixed-Y line gets its own score. Requires at least "
-            "3 consecutive readings; a zero or near-zero mean has no percentage. "
-            "Curvature can contribute; this is curve "
-            "jaggedness, not a measurement accuracy error.")
+            "Deviation from neighbour interpolation along the parameter curve. "
+            "Real curvature can contribute. Use Quality report for unloaded P95.")
         self._curve_noise_toggle.toggled.connect(self._toggle_noise_graph)
         self._noise_readout = QLabel()
         self._noise_readout.setSizePolicy(QSizePolicy.Policy.Expanding,
                                           QSizePolicy.Policy.Fixed)
         self._noise_readout.setStyleSheet(
-            f"color:{C_TEXT};background:transparent;border:none;")
+            f"color:{C_TEXT2};background:transparent;border:none;"
+            "font-family:'Cascadia Mono','Consolas',monospace;font-size:10px;")
         graph_controls.addWidget(self._noise_readout, 1)
         self._graph_context = QLabel()
+        self._graph_context.setStyleSheet(
+            f"color:{C_TEXT3};background:transparent;border:none;font-size:10px;")
         graph_controls.addWidget(self._graph_context)
         graph_controls.addWidget(self._curve_noise_toggle)
         graph_layout.addLayout(graph_controls)
-        graph_body = QHBoxLayout()
-        graph_body.setSpacing(8)
-        graph_body.addWidget(self._plot_stack, 1)
+        graph_splitter = QSplitter(Qt.Orientation.Horizontal)
+        graph_splitter.setChildrenCollapsible(False)
+        graph_splitter.setHandleWidth(6)
+        graph_splitter.setStyleSheet(
+            f"QSplitter::handle{{background:{C_BORDER};}}"
+            f"QSplitter::handle:hover{{background:{C_TEXT3};}}")
+        graph_splitter.addWidget(self._plot_stack)
         self._noise_graph_area = QWidget()
         self._noise_graph_area.setMinimumWidth(210)
         self._noise_graph_area.setMaximumWidth(340)
         noise_layout = QVBoxLayout(self._noise_graph_area)
-        noise_layout.setContentsMargins(0, 0, 0, 0)
-        noise_layout.setSpacing(2)
-        noise_layout.addWidget(QLabel("Curve noise (%) · normalized by each line's mean"))
+        noise_layout.setContentsMargins(4, 0, 0, 0)
+        noise_layout.setSpacing(3)
+        noise_hdr = QLabel("CURVE RESIDUAL  (%)")
+        noise_hdr.setStyleSheet(
+            f"color:{C_TEXT3};font-size:11px;font-weight:700;letter-spacing:0.6px;"
+            "background:transparent;border:none;")
+        noise_layout.addWidget(noise_hdr)
         self._noise_plot = CurveNoisePlot()
         noise_layout.addWidget(self._noise_plot, 1)
-        graph_body.addWidget(self._noise_graph_area)
-        graph_layout.addLayout(graph_body, 1)
+        graph_splitter.addWidget(self._noise_graph_area)
+        graph_splitter.setStretchFactor(0, 3)
+        graph_splitter.setStretchFactor(1, 2)
+        graph_splitter.setSizes([720, 380])
+        graph_layout.addWidget(graph_splitter, 1)
         self._splitter.addWidget(self._graph_area)
         self._splitter.setSizes([650, 240])
         self._plot_sizes = [650, 240]
@@ -611,7 +659,8 @@ class ParametricResultsPage(QWidget):
             f"QWidget#parametricTransport{{background:{C_SURFACE};"
             f"border-top:1px solid {C_BORDER};}}")
         transport = QHBoxLayout(bottom)
-        transport.setContentsMargins(16, 6, 16, 6)
+        transport.setContentsMargins(16, 10, 16, 10)
+        transport.setSpacing(8)
         previous = QPushButton("Previous")
         previous.setFixedWidth(76)
         previous.clicked.connect(lambda: self._step_frame(-1))
@@ -656,7 +705,16 @@ class ParametricResultsPage(QWidget):
         self._length_unit.setFixedWidth(64)
         self._length_unit.currentTextChanged.connect(self._length_unit_changed)
         transport.addWidget(self._length_unit)
+        from strainx.ui.components import ControlsToggle
+        self._control_bar = top
+        self._controls_toggle = ControlsToggle(self._set_controls_hidden)
+        transport.addSpacing(8)
+        transport.addWidget(self._controls_toggle)
         root.addWidget(bottom)
+
+    def _set_controls_hidden(self, hidden):
+        self._control_bar.setVisible(not hidden)
+        self._sidebar.setVisible(not hidden and not self._sidebar_toggle.isChecked())
 
     @property
     def current_field(self) -> str:
@@ -680,11 +738,15 @@ class ParametricResultsPage(QWidget):
         self._compute_request = None
         self._close_compute_progress()
 
+    def shutdown(self) -> None:
+        self.on_leave()
+
     def defer_next_sweep_load(self) -> None:
         """Keep the first disk-backed frame load off the GUI thread."""
         self._defer_next_sweep_load = True
 
     def set_sweep(self, sweep) -> None:
+        self._controls_toggle.setChecked(False)
         if self._compute_cancel is not None:
             self._compute_cancel[0] = True
         self._close_compute_progress()
@@ -735,10 +797,8 @@ class ParametricResultsPage(QWidget):
             combo.blockSignals(False)
         self._field_selector.set_available_fields(getattr(
             sweep, "available_fields", PARAMETRIC_FIELDS))
-        if sweep.strain_windows:
-            self._cache_note.setText(
-                "Temporal results are saved when viewed.")
-        else:
+        self._cache_note.setVisible(not sweep.strain_windows)
+        if not sweep.strain_windows:
             self._cache_note.setText(
                 "Correlation-only sweep. Resume analysis to build the "
                 "strain cache without rerunning correlation.")
@@ -797,7 +857,7 @@ class ParametricResultsPage(QWidget):
             column_layout.setSpacing(2)
             caption = QLabel(label)
             caption.setStyleSheet(
-                f"color:{C_TEXT3};font-size:9px;background:transparent;")
+                f"color:{C_TEXT3};font-size:11px;background:transparent;")
             column_layout.addWidget(caption)
             box = QSpinBox()
             box.setRange(0, 0)
@@ -947,6 +1007,11 @@ class ParametricResultsPage(QWidget):
         self._global_ranges.clear()
         self._data_changed()
 
+    @staticmethod
+    def _block_range(frame, span):
+        end = ((frame + 1) // span) * span
+        return end - span + 1, end
+
     def _quality_report(self):
         from strainx.ui.quality_report import QualityReport
         self._play.setChecked(False)
@@ -966,7 +1031,9 @@ class ParametricResultsPage(QWidget):
 
         dialog = QualityReport(self, PARAMETRIC_FIELDS[field][0], unit, cases,
                                self._frame.value(), self._sweep.frame_count, read,
-                               field not in ("Eeff_gl", "valid", "corr"))
+                               field not in ("Eeff_gl", "valid", "corr"),
+                               unloaded=getattr(self._sweep, "unloaded_pairs", ()),
+                               interval=lambda case, i: self._block_range(i, selected[case][2]))
         dialog.exec()
         dialog.deleteLater()
 
@@ -1023,6 +1090,7 @@ class ParametricResultsPage(QWidget):
         manual = self._manual_scale.isChecked()
         for widget in (self._range_min, self._range_max, self._fit_range):
             widget.setEnabled(manual)
+            widget.setVisible(manual)
         if manual and self._range_min.value() == self._range_max.value():
             self._fit_current_range()
         else:
@@ -1068,7 +1136,7 @@ class ParametricResultsPage(QWidget):
                                    ) -> tuple[float, float]:
         samples = []
         for case, window, span in selected:
-            for frame in range(max(0, span - 1), sweep.frame_count):
+            for frame in range(span - 1, sweep.frame_count, span):
                 if cancel_flag is not None and cancel_flag[0]:
                     raise RuntimeError("Temporal calculation cancelled.")
                 kwargs = {"temporal_span": span}
@@ -1116,7 +1184,7 @@ class ParametricResultsPage(QWidget):
             "Computing sequence scale" if coverage is not None else
             "Loading plot data")
         total_jobs = len(selected) + (sum(
-            max(0, sweep.frame_count - max(0, span - 1))
+            sweep.frame_count // span
             for _, _, span in selected) if coverage is not None else 0)
         self._compute_total = total_jobs
         if any(span > 1 for _, _, span in selected):
@@ -1226,7 +1294,7 @@ class ParametricResultsPage(QWidget):
                     self._summary.setText(
                         f"{self._compute_label}… "
                         f"{self._compute_completed}/{self._compute_total} "
-                        f"frames · ~{self._compute_percent}%")
+                        f"frames    ~{self._compute_percent}%")
             return
         cancelled = self._compute_cancel is not None and self._compute_cancel[0]
         self._compute_thread = None
@@ -1480,7 +1548,7 @@ class ParametricResultsPage(QWidget):
         mode = ("sequence" if self._global_scale.isChecked() else
                 "fixed" if self._manual_scale.isChecked() else "frame")
         self._summary.setText(
-            f"{len(selected)} parameter combinations  ·  shared {mode} "
+            f"{len(selected)} parameter combinations    shared {mode} "
             f"scale {limits[0]:.5g} to {limits[1]:.5g} {unit}")
         field = self.current_field
         cmap = self._cmap.currentText()
@@ -1506,14 +1574,15 @@ class ParametricResultsPage(QWidget):
             title = case.label
             if (temporal_span > 1 or "temporal" in (
                     self._axis_x.currentData(), self._axis_y.currentData())):
+                first, last = self._block_range(frame, temporal_span)
                 span_unit = "frame" if temporal_span == 1 else "frames"
-                title += (f"  ·  temporal span {temporal_span} {span_unit} "
+                title += (f"    temporal span {temporal_span} {span_unit} "
                           + ("· Insufficient temporal history"
                              if frame + 1 < temporal_span else
-                             f"ending at frame {frame + 1}"))
+                             f"· frames {first}–{last}"))
             if is_strain:
                 effective = max(strain_window, case.grid_spacing)
-                title += (f"  ·  strain window {strain_window} px"
+                title += (f"    strain window {strain_window} px"
                           f" (effective {effective})")
             panel = self._panels.get(key)
             if panel is None:
@@ -1634,8 +1703,8 @@ class ParametricResultsPage(QWidget):
         summary = "ROI median (hover to probe)" if preview else self._summary_mode.currentText()
         if self.current_field == "valid" and (preview or self._summary_mode.currentData() != "probe"):
             field_label, summary = "Valid centres", "count"
-        title = (f"{field_label} · "
-                 f"{summary} · frame "
+        title = (f"{field_label}    "
+                 f"{summary}    frame "
                  f"{self._frame.value() + 1}")
         value_label = field_label
         if unit:
@@ -1704,16 +1773,22 @@ class ParametricResultsPage(QWidget):
             axis.yaxis.label.set_fontsize(9)
             axis.xaxis.label.set_fontsize(9)
             axis.tick_params(colors=C_TEXT2, labelsize=8)
-            axis.xaxis.label.set_color(C_TEXT)
-            axis.yaxis.label.set_color(C_TEXT)
+            axis.xaxis.label.set_color(C_TEXT2)
+            axis.xaxis.label.set_fontsize(9)
+            axis.yaxis.label.set_color(C_TEXT2)
+            axis.yaxis.label.set_fontsize(9)
             axis.title.set_color(C_TEXT)
-            for spine in axis.spines.values():
-                spine.set_color(C_BORDER)
+            axis.title.set_fontsize(9.5)
+            axis.title.set_fontweight("bold")
+            for spine in ("top", "right"):
+                axis.spines[spine].set_visible(False)
+            for spine in ("left", "bottom"):
+                axis.spines[spine].set_color(C_BORDER)
         return axes
 
     def _toggle_noise_graph(self, visible):
         self._curve_noise_toggle.setText(
-            "Hide noise graph" if visible else "Show noise graph")
+            "Hide residuals" if visible else "Show residuals")
         self._update_plot(self._loaded, self._selected())
 
     def _update_curve_noise(self, points, selected, unit):
@@ -1726,9 +1801,9 @@ class ParametricResultsPage(QWidget):
             return
         if not points:
             self._noise_readout.setText(
-                "Curve noise: hover a valid point" if
+                "Curve residual: hover a valid point" if
                 self._summary_mode.currentData() == "probe" else
-                "Curve noise: no readings")
+                "Curve residual: no readings")
             self._noise_plot.set_series([], self._noise_readout.text())
             return
         x_key, y_key = self._axis_x.currentData(), self._axis_y.currentData()
@@ -1765,20 +1840,20 @@ class ParametricResultsPage(QWidget):
         if not y_key:
             summary = available[0] if available else None
             if summary is None:
-                self._noise_readout.setText("Curve noise: requires 3 consecutive readings")
+                self._noise_readout.setText("Curve residual: requires 3 consecutive readings")
             else:
                 score = (f"{summary['percent']:.3g}%" if summary['percent'] is not None
                          else "— (zero or near-zero mean)")
                 self._noise_readout.setText(
-                    f"Curve noise: {score} · RMS {summary['rms']:.3g} {unit} · "
+                    f"Curve residual: {score}    RMS {summary['rms']:.3g} {unit}    "
                     f"mean {summary['mean']:.3g} {unit}")
             return
         percentages = [s['percent'] for s in available if s['percent'] is not None]
         self._noise_readout.setText(
-            f"Curve noise: {min(percentages):.3g}%–{max(percentages):.3g}%"
+            f"Curve residual: {min(percentages):.3g}%–{max(percentages):.3g}%"
             if percentages else
-            "Curve noise: — (zero or near-zero means)" if available else
-            "Curve noise: requires 3 consecutive readings per line")
+            "Curve residual: — (zero or near-zero means)" if available else
+            "Curve residual: requires 3 consecutive readings per line")
 
     def _render_noise_graph(self, unit, has_y_axis):
         series = []

@@ -97,6 +97,7 @@ class Wizard(QMainWindow):
 
         self._step_bar = WizardStepper(_STEPS, current_index=0)
         self._step_bar.setVisible(False)
+        self._step_bar.step_clicked.connect(self._on_step_clicked)
         root.addWidget(self._step_bar)
 
         self._stack = QStackedWidget()
@@ -146,7 +147,13 @@ class Wizard(QMainWindow):
             self._step_bar.setVisible(False)
         else:
             self._step_bar.setVisible(True)
-            self._step_bar.set_step(min(len(_STEPS) - 1, max(0, idx - 1)))
+            skipped = set() if self.dynamic_roi_enabled() else {2}
+            running = self._analysis.is_running() if hasattr(self._analysis, "is_running") else False
+            self._step_bar.set_step(
+                max(0, idx - 1),
+                skipped=skipped,
+                navigation_enabled=not (running and page_with_enter is self._analysis),
+            )
 
         # Populate the incoming page before control returns to Qt's event loop.
         # The old 50 ms timer let the newly selected page paint once with stale
@@ -159,6 +166,41 @@ class Wizard(QMainWindow):
         if page_with_enter is not None and hasattr(page_with_enter, "on_enter"):
             page_with_enter.on_enter()
 
+    def sync_stepper(self) -> None:
+        """Refresh step-bar skipped/enabled states without navigating."""
+        idx = self._stack.currentIndex()
+        page = self._stack.widget(idx)
+        if page in (self._mode, self._parametric_results):
+            return
+        skipped = set() if self.dynamic_roi_enabled() else {2}
+        running = self._analysis.is_running() if hasattr(self._analysis, "is_running") else False
+        self._step_bar.set_step(
+            max(0, idx - 1),
+            skipped=skipped,
+            navigation_enabled=not (running and page is self._analysis),
+        )
+
+    def _on_step_clicked(self, step_index: int) -> None:
+        """Jump to an already-visited step when no analysis is actively running."""
+        if hasattr(self._analysis, "is_running") and self._analysis.is_running():
+            return
+        targets = (
+            self.go_welcome,
+            self.go_roi,
+            self.go_dynamic_roi,
+            self.go_params,
+            self.go_analysis,
+            self.go_results,
+        )
+        if step_index >= self._stack.currentIndex() - 1 or step_index == 4:
+            return
+        if step_index == 2 and not self.dynamic_roi_enabled():
+            return
+        if step_index == 5 and not self.analysis.results:
+            return
+        if 0 <= step_index < len(targets):
+            targets[step_index]()
+
     def new_session(self) -> None:
         """
         Full reset. "New Session" previously only navigated back to the welcome
@@ -169,19 +211,27 @@ class Wizard(QMainWindow):
             self.analysis.cancel()
         except Exception:
             pass
+        try:
+            self._analysis.shutdown(timeout_ms=2000)
+        except Exception:
+            pass
         self.analysis = DICAnalysis()
         self.seed_xy = None
         self.use_gpu = bool(getattr(self.analysis, "prefer_gpu", True))
         self.analysis_mode = None
         self.parametric_sweep = None
+        self._step_bar.reset_progress()
         # These are concrete lifecycle operations, not optional plugin hooks.
         # Calling them explicitly makes ownership visible to readers and static
         # analysis, which previously misreported all three methods as dead.
         cleanup_actions = (
-            self._results.reset_markers,
+            self._welcome.reset_page,
+            self._roi.reset_page,
             self._dynroi.reset_page,
+            self._params.reset_page,
             self._analysis.on_before_show,
             self._dynroi.on_before_show,
+            self._results.reset_markers,
             self._results.on_before_show,
         )
         for cleanup in cleanup_actions:
@@ -240,4 +290,11 @@ class Wizard(QMainWindow):
         if not self._analysis.shutdown():
             event.ignore()
             return
+        for page in (self._welcome, self._dynroi, self._results, self._parametric_results):
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception:
+                    pass
         event.accept()

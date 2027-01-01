@@ -22,10 +22,10 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QDialog,
-    QSlider, QComboBox, QCheckBox, QFrame, QSizePolicy,
+    QSlider, QComboBox, QCheckBox, QFrame, QSizePolicy, QScrollArea,
     QFileDialog, QMessageBox, QSpinBox, QToolButton, QProgressBar,
     QListWidget, QListWidgetItem, QGridLayout, QDoubleSpinBox,
-    QRadioButton, QButtonGroup,
+    QRadioButton, QButtonGroup, QMenu,
 )
 
 from strainx.core.stats import field_summary, robust_limits
@@ -47,7 +47,7 @@ from strainx.ui.image_canvas import ImageCanvas, marker_color
 
 from strainx.ui.theme import (
     C_ACCENT, C_BORDER, C_CARD, C_RAISED, C_SUCCESS,
-    C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3, C_WARNING,
+    C_SURFACE, C_TEXT, C_TEXT2, C_TEXT3,
 )
 
 
@@ -179,7 +179,8 @@ class _PairTask(QRunnable):
                  cancel_flag: list,
                  include_strain: bool = True,
                  include_rate: bool = True,
-                 cache_path: Optional[str] = None) -> None:
+                 cache_path: Optional[str] = None, frame_mean: bool = False,
+                 tensor_first: bool = False) -> None:
         super().__init__()
         self.signals = _PairTaskSignals()
         self._analysis = analysis
@@ -192,19 +193,26 @@ class _PairTask(QRunnable):
         self._include_strain = bool(include_strain)
         self._include_rate = bool(include_rate)
         self._cache_path = cache_path
+        self._tensor_first = tensor_first
+        self._frame_mean = frame_mean
 
     def run(self) -> None:
         try:
             a, b = self._pair
-            result = self._analysis.pair_kinematics(
-                a, b, strain_window=self._strain_window,
-                use_gpu=self._use_gpu,
-                progress_cb=lambda fraction, message: self.signals.progress.emit(
-                    self._generation, self._index,
-                    int(np.clip(fraction, 0.0, 1.0) * 100), message),
-                cancel_flag=self._cancel_flag,
-                include_strain=self._include_strain,
-                include_rate=self._include_rate)
+            if self._frame_mean:
+                from strainx.core.temporal import frame_mean
+                result = frame_mean(self._analysis, a, b, self._cancel_flag,
+                                    tensor_first=self._tensor_first)
+            else:
+                result = self._analysis.pair_kinematics(
+                    a, b, strain_window=self._strain_window,
+                    use_gpu=self._use_gpu,
+                    progress_cb=lambda fraction, message: self.signals.progress.emit(
+                        self._generation, self._index,
+                        int(np.clip(fraction, 0.0, 1.0) * 100), message),
+                    cancel_flag=self._cancel_flag,
+                    include_strain=self._include_strain,
+                    include_rate=self._include_rate)
             if self._cancel_flag[0]:
                 raise RuntimeError("Temporal calculation cancelled.")
             if self._cache_path:
@@ -365,10 +373,17 @@ class MarkerHistoryDialog(QDialog):
         requested = tuple(self.group_combo.currentData())
         units = history["units"]
         self.figure.clear()
+        self.figure.set_facecolor(C_CARD)
         axes = self.figure.subplots(len(requested), 1, sharex=True, squeeze=False)[:, 0]
         any_data = False
         styles = ("-", "--", "-.", ":")
         for axis, field in zip(axes, requested):
+            axis.set_facecolor(C_SURFACE)
+            axis.tick_params(colors=C_TEXT2, labelsize=8)
+            for spine in ("top", "right"):
+                axis.spines[spine].set_visible(False)
+            for spine in ("left", "bottom"):
+                axis.spines[spine].set_color(C_BORDER)
             unit = history["position_unit"] if field in ("x", "y") else units.get(field, "")
             for marker_index, marker in enumerate(history["markers"]):
                 values = (marker[field] if field in ("x", "y") else
@@ -378,13 +393,19 @@ class MarkerHistoryDialog(QDialog):
                 if finite.any():
                     color = marker_color(int(marker["label"][1:]) - 1).name()
                     axis.plot(marker["time"], values, styles[marker_index % len(styles)],
-                              color=color, linewidth=1.5, label=marker["label"])
+                              color=color, linewidth=1.6, label=marker["label"])
                     any_data = True
-            axis.set_ylabel(f"{field}\n[{unit}]" if unit else field)
-            axis.grid(True, alpha=0.25)
-        axes[-1].set_xlabel("Time [s]" if history["time_unit"] == "s" else "Frame")
-        if len(history["markers"]) <= 20:
-            axes[0].legend(loc="best", ncols=min(4, len(history["markers"])))
+            axis.set_ylabel(f"{field}\n[{unit}]" if unit else field,
+                            color=C_TEXT2, fontsize=9)
+            axis.grid(True, color=C_BORDER, linestyle="--", linewidth=0.6, alpha=0.55)
+        axes[-1].set_xlabel("Time [s]" if history["time_unit"] == "s" else "Frame",
+                            color=C_TEXT2, fontsize=9)
+        if len(history["markers"]) <= 20 and any_data:
+            legend = axes[0].legend(
+                loc="best", ncols=min(4, len(history["markers"])),
+                facecolor=C_CARD, edgecolor=C_BORDER, fontsize=8)
+            for text in legend.get_texts():
+                text.set_color(C_TEXT)
         self.canvas.draw_idle()
         count = len(history["markers"])
         self.status.setText(
@@ -481,15 +502,17 @@ class _TemporalHistoryTask(QRunnable):
                 result.Gxy_rate = np.asarray(
                     2.0 * rates["Exy_rate"], np.float32)
 
-                # The first averaged frame spans its selected pair. Subsequent
-                # sliding frames advance by their endpoint cadence (normally
-                # one source frame); non-overlapping frames advance by a block.
-                if previous_endpoint is None:
-                    step_dt = float(result.elapsed)
-                else:
-                    endpoint_step = int(endpoint) - int(previous_endpoint)
-                    step_dt = (endpoint_step / max(self._analysis.fps, 1e-9)
-                               if endpoint_step > 0 else float(result.elapsed))
+                # Consecutive non-overlapping blocks advance by each block's
+                # exact elapsed duration (no overlapping double-count).
+                step_dt = float(result.elapsed)
+                if previous_endpoint is not None and _start != previous_endpoint:
+                    # Legacy files can contain overlapping windows. Only
+                    # advance through intervals not integrated previously.
+                    if not _start < previous_endpoint < endpoint:
+                        raise ValueError("Rebuild the sequence with consecutive blocks.")
+                    step_dt = (endpoint - previous_endpoint) / self._analysis.fps
+                if not np.isfinite(step_dt) or step_dt <= 0:
+                    raise ValueError("Check acquisition FPS and block duration.")
                 step_u = np.asarray(result.Vx) * step_dt
                 step_v = np.asarray(result.Vy) * step_dt
                 tracker.seed(valid)
@@ -545,6 +568,8 @@ class ResultsPage(QWidget):
         self._pair_active: set[tuple[int, int]] = set()
         self._pair_tasks: dict[tuple[int, int], _PairTask] = {}
         self._pair_global_ranges: dict[tuple, tuple[float, float]] = {}
+        self._legacy_rate_support = False
+        self._tensor_first = False
         self._pair_sequence_mode = "custom"
         self._pair_store = None
         self._pair_store_dirs: dict[int, str] = {}
@@ -627,8 +652,8 @@ class ResultsPage(QWidget):
             f"QWidget#resultsTopBar{{background:{C_SURFACE};"
             f"border-bottom:1px solid {C_BORDER};}}")
         top_outer = QVBoxLayout(top)
-        top_outer.setContentsMargins(14, 5, 14, 5)
-        top_outer.setSpacing(4)
+        top_outer.setContentsMargins(16, 8, 16, 8)
+        top_outer.setSpacing(8)
 
         top_lay = QHBoxLayout()        # row 1 — what is displayed
         top_lay.setContentsMargins(0, 0, 0, 0)
@@ -640,17 +665,26 @@ class ResultsPage(QWidget):
         row_sep.setStyleSheet(f"background:{C_BORDER}; max-height:1px; border:none;")
         top_outer.addWidget(row_sep)
 
-        disp_lay = QHBoxLayout()       # row 2 — how it is drawn
+        display = QWidget()
+        disp_lay = QHBoxLayout(display)       # row 2 — how it is drawn
         disp_lay.setContentsMargins(0, 0, 0, 0)
         disp_lay.setSpacing(8)
-        top_outer.addLayout(disp_lay)
+        top_outer.addWidget(display)
+        display.hide()
+        row_sep.hide()
 
-        new_btn = QPushButton("New session")
-        new_btn.setFixedWidth(120)
-        new_btn.clicked.connect(self._wizard.new_session)
-        top_lay.addWidget(new_btn)
-
-        top_lay.addSpacing(12)
+        session = QPushButton("Session")
+        session_menu = QMenu(session)
+        go_params = getattr(self._wizard, "go_params", None)
+        if callable(go_params):
+            session_menu.addAction("Edit parameters…", go_params)
+        self._remove_average = session_menu.addAction("Remove averages…", self._confirm_discard)
+        self._remove_average.setEnabled(False)
+        session_menu.addSeparator()
+        session_menu.addAction("New session…", self._wizard.new_session)
+        session.setMenu(session_menu)
+        top_lay.addWidget(session)
+        top_lay.addSpacing(8)
 
         self._field_selector = FieldFamilySelector(
             FIELDS, FIELD_GROUPS, self._field)
@@ -673,11 +707,11 @@ class ResultsPage(QWidget):
         self._streak_chk = QCheckBox("Streaklines")
         self._streak_chk.setToolTip(
             "Trace trajectories from markers placed on the image.")
-        self._streak_chk.setStyleSheet(f"color:{C_ACCENT}; font-size: 12px; font-weight: 800;")
+        self._streak_chk.setStyleSheet(f"color:{C_TEXT}; font-size:12px;")
         self._streak_chk.toggled.connect(self._on_streak_toggled)
         top_lay.addWidget(self._streak_chk)
 
-        self._place_btn = QPushButton("＋ Place markers")
+        self._place_btn = QPushButton("Place markers")
         self._place_btn.setCheckable(True)
         self._place_btn.setMinimumHeight(32)
         self._place_btn.setToolTip("Click to place a marker, drag to move it, or press Delete to remove it.")
@@ -699,11 +733,9 @@ class ResultsPage(QWidget):
         self._clear_markers_btn.setStyleSheet(
             f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
             f" padding:3px 10px; border-radius:3px; font-size:11px;")
-        top_lay.addWidget(self._clear_markers_btn)
 
         self._trail_lbl = QLabel("Trail:")
         self._trail_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
-        top_lay.addWidget(self._trail_lbl)
 
         self._trail_combo = QComboBox()
         self._trail_combo.addItem("Full", 0)
@@ -713,21 +745,29 @@ class ResultsPage(QWidget):
         self._trail_combo.setFixedWidth(96)
         self._trail_combo.currentIndexChanged.connect(
             lambda _index: self._render_trajectories(self._frame))
-        top_lay.addWidget(self._trail_combo)
 
         for w in (self._place_btn, self._marker_count_lbl, self._clear_markers_btn,
                   self._trail_lbl, self._trail_combo):
             w.setVisible(False)
 
-        top_lay.addSpacing(12)
-
-        vsep2 = QFrame()
-        vsep2.setFrameShape(QFrame.Shape.VLine)
-        vsep2.setStyleSheet(f"background:{C_BORDER}; max-width:1px;")
-        top_lay.addWidget(vsep2)
-        # ────────────────────────────────────────────────────
-
         top_lay.addStretch()
+        self._display_btn = QPushButton("Display")
+        self._display_btn.setCheckable(True)
+        self._display_btn.toggled.connect(display.setVisible)
+        self._display_btn.toggled.connect(row_sep.setVisible)
+        top_lay.addWidget(self._display_btn)
+        self._export_btn = QPushButton("Export")
+        menu = QMenu(self._export_btn)
+        menu.addAction("Current frame or block (CSV)…", self._export_csv)
+        menu.addAction("Analysis (HDF5)…", self._export_hdf5)
+        menu.addAction("Video or image sequence…", self._export_video)
+        menu.addSeparator()
+        marker_action = menu.addAction("Marker history, individual frames (CSV)…", self._export_marker_timeseries)
+        menu.aboutToShow.connect(lambda: marker_action.setEnabled(bool(self._canvas.markers)))
+        self._export_btn.setMenu(menu)
+        top_lay.addWidget(self._export_btn)
+        for action in (session, self._display_btn, self._export_btn):
+            action.setFixedSize(108, 32)
 
         # Colormap
         cmap_lbl = QLabel("Colormap:")
@@ -761,6 +801,7 @@ class ResultsPage(QWidget):
             sb.setFixedWidth(96)
             sb.setToolTip(tip)
             sb.setEnabled(False)
+            sb.hide()
             sb.setKeyboardTracking(False)   # only fire on commit, not per digit
             sb.valueChanged.connect(self._refresh_overlay)
             disp_lay.addWidget(sb)
@@ -770,6 +811,7 @@ class ResultsPage(QWidget):
         self._range_fit_btn.setToolTip(
             "Set the limits from this frame, then keep them fixed.")
         self._range_fit_btn.setEnabled(False)
+        self._range_fit_btn.hide()
         self._range_fit_btn.clicked.connect(self._fit_range_to_frame)
         disp_lay.addWidget(self._range_fit_btn)
 
@@ -830,31 +872,61 @@ class ResultsPage(QWidget):
                                    QSizePolicy.Policy.Expanding)
         body_lay.addWidget(self._canvas, 1)
 
-        # Right sidebar
+        # Right sidebar (scrollable so opening Streaklines + Temporal Sequence
+        # never clips controls off the bottom on compact screens).
         sidebar = QWidget()
-        sidebar.setMinimumWidth(266)
         sidebar.setObjectName("resultsSidebar")
         sidebar.setStyleSheet(
-            f"QWidget#resultsSidebar{{background:{C_SURFACE};"
-            f"border-left:1px solid {C_BORDER};}}"
+            f"QWidget#resultsSidebar{{background:{C_SURFACE};}}"
+            "QWidget#resultsSidebar QLabel{background:transparent;}"
         )
         sb_lay = QVBoxLayout(sidebar)
-        sb_lay.setContentsMargins(16, 20, 16, 20)
+        sb_lay.setContentsMargins(14, 16, 14, 16)
         sb_lay.setSpacing(10)
+
+        self._timeline = QComboBox()
+        self._timeline.hide()
+        self._timeline.addItems(["Individual frames", "Block averages"])
+        self._timeline.setAccessibleName("Displayed sequence")
+        self._timeline.activated.connect(self._select_timeline)
+        self._timeline.setMinimumHeight(32)
+        sb_lay.addWidget(self._timeline)
+        self._pair_btn = QPushButton("Average frames…")
+        self._pair_btn.setMinimumHeight(32)
+        self._pair_btn.setToolTip("Average consecutive frames at fixed grid points")
+        self._pair_btn.clicked.connect(self._open_pair_dialog)
+        sb_lay.addWidget(self._pair_btn)
+        self._gap_preview = QComboBox()
+        self._gap_preview.setAccessibleName("Strain rate gap display")
+        self._gap_preview.addItems(["Measured only", "Fill tracked gaps", "Fill enclosed gaps"])
+        self._gap_preview.setToolTip(
+            "Tracked gaps require motion in at least one frame. Enclosed gaps may include "
+            "untracked regions. Estimates are excluded from statistics and exports.")
+        self._gap_preview.setCurrentIndex(1)
+        self._gap_preview.currentIndexChanged.connect(self._refresh_overlay)
+        self._gap_preview.hide()
+        sb_lay.addWidget(self._gap_preview)
+        self._support_note = QLabel()
+        self._support_note.setWordWrap(True)
+        self._support_note.setStyleSheet(f"color:{C_TEXT2};font-size:11px;")
+        self._support_note.hide()
+        sb_lay.addWidget(self._support_note)
+        self._preview_rates = None
+        sb_lay.addWidget(self._sep())
 
         # Stats
         stats_head_row = QHBoxLayout()
         stats_head_row.setContentsMargins(0, 0, 0, 0)
         stats_hdr = QLabel("STATISTICS")
         stats_hdr.setStyleSheet(
-            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
+            f"color:{C_TEXT3}; font-size:11px; font-weight:700; letter-spacing:0.3px;"
         )
         stats_head_row.addWidget(stats_hdr)
         stats_head_row.addStretch()
         self._stats_unit_lbl = QLabel("")
         self._stats_unit_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._stats_unit_lbl.setStyleSheet(
-            f"color:{C_TEXT2}; font-size:9px; font-style:italic;")
+            f"color:{C_TEXT2}; font-size:11px; font-style:italic;")
         stats_head_row.addWidget(self._stats_unit_lbl)
         sb_lay.addLayout(stats_head_row)
 
@@ -888,18 +960,18 @@ class ResultsPage(QWidget):
             cell.setStyleSheet(
                 "QWidget#statisticsCell{background:transparent;border:none;}")
             row = QHBoxLayout(cell)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(3)
-            k_lbl = QLabel(stat + ":")
+            row.setContentsMargins(0, 1, 0, 1)
+            row.setSpacing(8)
+            k_lbl = QLabel(stat)
             k_lbl.setStyleSheet(
-                f"color:{C_TEXT2}; font-size:9px; "
+                f"color:{C_TEXT2}; font-size:10px; "
                 "background:transparent; border:none;")
             k_lbl.setToolTip(tip)
             row.addWidget(k_lbl)
             v_lbl = QLabel("—")
             v_lbl.setStyleSheet(
-                f"color:{C_TEXT}; font-size:10px; "
-                f"font-family:'Fira Code','Cascadia Code',monospace; "
+                f"color:{C_TEXT}; font-size:11px; "
+                f"font-family:'Fira Code','Cascadia Mono','Consolas',monospace; "
                 "background:transparent; border:none;"
             )
             v_lbl.setToolTip(tip)
@@ -931,40 +1003,20 @@ class ResultsPage(QWidget):
         cb_head_row.setContentsMargins(0, 0, 0, 0)
         cb_hdr = QLabel("COLORBAR")
         cb_hdr.setStyleSheet(
-            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
+            f"color:{C_TEXT3}; font-size:11px; font-weight:700; letter-spacing:0.3px;"
         )
         cb_head_row.addWidget(cb_hdr)
         cb_head_row.addStretch()
         self._colorbar_unit_lbl = QLabel("")
         self._colorbar_unit_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._colorbar_unit_lbl.setStyleSheet(
-            f"color:{C_TEXT2}; font-size:9px; font-style:italic;")
+            f"color:{C_TEXT2}; font-size:11px; font-style:italic;")
         cb_head_row.addWidget(self._colorbar_unit_lbl)
         sb_lay.addLayout(cb_head_row)
         self._colorbar = ResultColorBar()
         sb_lay.addWidget(self._colorbar)
 
         sb_lay.addWidget(self._sep())
-
-        # Export
-        exp_hdr = QLabel("EXPORT OPTIONS")
-        exp_hdr.setStyleSheet(
-            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;"
-        )
-        sb_lay.addWidget(exp_hdr)
-
-        export_actions = QWidget()
-        export_lay = QVBoxLayout(export_actions)
-        export_lay.setContentsMargins(0, 0, 0, 0)
-        export_lay.setSpacing(0)
-        for label, slot in [("CSV (this frame)", self._export_csv),
-                            ("HDF5 (all frames)", self._export_hdf5),
-                            ("Video / image sequence…", self._export_video)]:
-            btn = QPushButton(label)
-            btn.setFixedHeight(34)
-            btn.clicked.connect(slot)
-            export_lay.addWidget(btn)
-        sb_lay.addWidget(export_actions)
 
         # ── Marker panel (visible only while Streaklines is on) ──
         self._marker_panel = QWidget()
@@ -976,6 +1028,13 @@ class ResultsPage(QWidget):
         mk_hdr.setStyleSheet(
             f"color:{C_TEXT3}; font-size:10px; font-weight:800; letter-spacing:1px;")
         mp_lay.addWidget(mk_hdr)
+        marker_tools = QHBoxLayout()
+        marker_tools.setSpacing(8)
+        marker_tools.addWidget(self._trail_lbl)
+        marker_tools.addWidget(self._trail_combo)
+        marker_tools.addStretch()
+        marker_tools.addWidget(self._clear_markers_btn)
+        mp_lay.addLayout(marker_tools)
 
         self._marker_hint = QLabel(
             "Enable <b>Place markers</b> and click the image to add a point to track.")
@@ -1004,18 +1063,6 @@ class ResultsPage(QWidget):
             lambda: self._canvas.remove_marker(self._canvas.selected_marker))
         mp_lay.addWidget(self._del_marker_btn)
 
-        self._marker_csv_btn = QPushButton("Export temporal data (CSV)…")
-        self._marker_csv_btn.setFixedHeight(26)
-        self._marker_csv_btn.setToolTip(
-            "Write each marker's full history to one spreadsheet.\n"
-            "One row per frame per marker, with position and every\n"
-            "field sampled at that point.")
-        self._marker_csv_btn.setStyleSheet(
-            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
-            f" border-radius:3px; font-size:10px;")
-        self._marker_csv_btn.clicked.connect(self._export_marker_timeseries)
-        mp_lay.addWidget(self._marker_csv_btn)
-
         self._marker_plot_btn = QPushButton("Graph temporal data…")
         self._marker_plot_btn.setFixedHeight(28)
         self._marker_plot_btn.setToolTip(
@@ -1028,49 +1075,6 @@ class ResultsPage(QWidget):
         mp_lay.addWidget(self._marker_plot_btn)
 
         self._marker_panel.setVisible(False)
-
-        # ── Smoothed frame-pair sequence ────────────────────────────
-        pair_hdr = QLabel("TEMPORAL SEQUENCE")
-        pair_hdr.setStyleSheet(
-            f"color:{C_TEXT3}; font-size:9px; font-weight:700; letter-spacing:0.8px;")
-        sb_lay.addWidget(pair_hdr)
-
-        self._pair_btn = QPushButton("Create temporal sequence…")
-        self._pair_btn.setFixedHeight(30)
-        self._pair_btn.setToolTip(
-            "Build a playable sequence of longer frame intervals. Each one\n"
-            "composes material motion and recomputes velocity, strain rate\n"
-            "and Green-Lagrange strain.")
-        self._pair_btn.clicked.connect(self._pair_button_clicked)
-        sb_lay.addWidget(self._pair_btn)
-
-        self._pair_banner = QLabel("")
-        self._pair_banner.setWordWrap(True)
-        self._pair_banner.setStyleSheet(
-            f"color:{C_SUCCESS}; font-size:10px; background:{C_CARD};"
-            f" border:1px solid {C_SUCCESS}; border-radius:3px; padding:6px;")
-        self._pair_banner.setVisible(False)
-
-        self._pair_exit_btn = QPushButton("← Back to single frames")
-        self._pair_exit_btn.setFixedHeight(26)
-        self._pair_exit_btn.setStyleSheet(
-            f"background:{C_CARD}; color:{C_TEXT2}; border:1px solid {C_BORDER};"
-            f" border-radius:3px; font-size:10px;")
-        self._pair_exit_btn.clicked.connect(self._clear_pair_average)
-        self._pair_exit_btn.setVisible(False)
-        sb_lay.addWidget(self._pair_exit_btn)
-
-        self._pair_clear_btn = QPushButton("Clear saved temporal data")
-        self._pair_clear_btn.setFixedHeight(26)
-        self._pair_clear_btn.setStyleSheet(
-            f"background:{C_CARD}; color:{C_WARNING}; border:1px solid {C_WARNING};"
-            f" border-radius:3px; font-size:10px;")
-        self._pair_clear_btn.setToolTip(
-            "Discard the temporal cache and pair list. This cannot be undone.\n"
-            "Back to single frames keeps them.")
-        self._pair_clear_btn.clicked.connect(self._discard_pair_data)
-        self._pair_clear_btn.setVisible(False)
-        sb_lay.addWidget(self._pair_clear_btn)
 
         # Marker controls belong after the temporal controls: trajectories can
         # be used in either timeline, while the temporal sequence determines
@@ -1088,13 +1092,16 @@ class ResultsPage(QWidget):
         sb_lay.addWidget(self._export_progress)
 
         sb_lay.addStretch()
-        from PyQt6.QtWidgets import QScrollArea
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(296)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidget(sidebar)
-        body_lay.addWidget(scroll)
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sidebar_scroll.setFixedWidth(264)
+        sidebar_scroll.setStyleSheet(
+            f"QScrollArea{{background:{C_SURFACE};border-left:1px solid {C_BORDER};}}")
+        sidebar_scroll.setWidget(sidebar)
+        body_lay.addWidget(sidebar_scroll)
         root.addWidget(body, 1)
 
         # ── Bottom: temporal scrubber ─────────────────────────────────
@@ -1116,7 +1123,8 @@ class ResultsPage(QWidget):
         bot_lay.addWidget(self._reset_view_btn)
         # ──────────────────────────────────────────────────────────────
 
-        self._prev_btn = self._nav_btn("◀", self._prev_frame)
+        self._prev_btn = self._nav_btn("‹", self._prev_frame)
+        self._prev_btn.setAccessibleName("Previous frame")
         bot_lay.addWidget(self._prev_btn)
 
         self._slider = QSlider(Qt.Orientation.Horizontal)
@@ -1125,7 +1133,8 @@ class ResultsPage(QWidget):
         self._slider.valueChanged.connect(self._on_slider)
         bot_lay.addWidget(self._slider, 1)
 
-        self._next_btn = self._nav_btn("▶", self._next_frame)
+        self._next_btn = self._nav_btn("›", self._next_frame)
+        self._next_btn.setAccessibleName("Next frame")
         bot_lay.addWidget(self._next_btn)
 
         bot_lay.addSpacing(12)
@@ -1144,14 +1153,15 @@ class ResultsPage(QWidget):
         self._play_btn.toggled.connect(self._toggle_play)
         bot_lay.addWidget(self._play_btn)
 
-        fps_lbl = QLabel("FPS:")
+        fps_lbl = QLabel("Playback")
         fps_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:11px;")
         bot_lay.addWidget(fps_lbl)
 
         self._fps_spin = QSpinBox()
         self._fps_spin.setRange(1, 30)
         self._fps_spin.setValue(5)
-        self._fps_spin.setFixedWidth(64)
+        self._fps_spin.setSuffix(" fps")
+        self._fps_spin.setFixedWidth(82)
         # The rate is read fresh on every tick by _advance, so changing it
         # mid-playback takes effect at the next frame without restarting.
         self._fps_spin.setToolTip(
@@ -1198,7 +1208,18 @@ class ResultsPage(QWidget):
         self._unit_combo.currentTextChanged.connect(self._on_calibration_changed)
         bot_lay.addWidget(self._unit_combo)
 
+        from strainx.ui.components import ControlsToggle
+        self._controls_toggle = ControlsToggle(self._set_controls_hidden)
+        self._control_panels = (top, sidebar_scroll)
+        bot_lay.addSpacing(8)
+        bot_lay.addWidget(self._controls_toggle)
         root.addWidget(bottom)
+
+    def _set_controls_hidden(self, hidden):
+        # A hidden placement tool must never consume a click or Backspace.
+        self._canvas.set_marker_mode(not hidden and self._place_btn.isChecked())
+        for panel in self._control_panels:
+            panel.setVisible(not hidden)
 
     def _on_calibration_changed(self, *_):
         if getattr(self, "_syncing_calibration", False):
@@ -1245,8 +1266,8 @@ class ResultsPage(QWidget):
         self._render_trajectories(self._frame)
 
     def _on_place_toggled(self, on: bool) -> None:
-        self._canvas.set_marker_mode(on)
-        self._place_btn.setText("● Placing…" if on else "＋ Place markers")
+        self._canvas.set_marker_mode(on and not self._controls_toggle.isChecked())
+        self._place_btn.setText("Stop placing" if on else "Place markers")
 
     def _on_marker_requested(self, x: float, y: float) -> None:
         """
@@ -1352,7 +1373,7 @@ class ResultsPage(QWidget):
                 status = f"{npts} pts"
             else:
                 status = "—"
-            it = QListWidgetItem(f"  {i+1}.   x={x:.0f}, y={y:.0f}    ·  {status}")
+            it = QListWidgetItem(f"  {i+1}.   x={x:.0f}, y={y:.0f}    {status}")
             it.setForeground(marker_color(i))
             self._marker_list.addItem(it)
         sel = self._canvas.selected_marker
@@ -1466,6 +1487,7 @@ class ResultsPage(QWidget):
 
     def on_before_show(self) -> None:
         """Cheap synchronous blanking so no stale frame is ever painted."""
+        self._controls_toggle.setChecked(False)
         try:
             self._play_timer.stop()
             self._scrub_timer.stop()
@@ -1482,10 +1504,31 @@ class ResultsPage(QWidget):
             self._place_btn.setChecked(False)
             self._slider.setValue(0)
             self._frame = 0
+            self._pair_mode = False
+            self._timeline.hide()
+            self._remove_average.setEnabled(False)
+            self._export_progress.hide()
+            self._probe_lbl.setText("Hover the image to read a value")
             for lbl in getattr(self, "_stat_labels", {}).values():
                 lbl.setText("—")
         except Exception:
             pass
+
+    def on_leave(self) -> None:
+        self._play_timer.stop()
+        self._scrub_timer.stop()
+        self._play_btn.setChecked(False)
+        self._invalidate_pair_jobs()
+
+    def shutdown(self) -> None:
+        self._play_timer.stop()
+        self._scrub_timer.stop()
+        self._invalidate_pair_jobs()
+        self._pair_pool.waitForDone(1500)
+        for attr in ("_export_worker", "_video_worker"):
+            worker = getattr(self, attr, None)
+            if worker is not None and worker.isRunning():
+                worker.wait(2000)
 
     def on_enter(self) -> None:
         """Refresh after analysis completes."""
@@ -1511,7 +1554,12 @@ class ResultsPage(QWidget):
         # re-analysis would silently show the previous run's numbers.
         self._pair_avg = None
         self._pair_mode = False
+        self._gap_preview.blockSignals(True)
+        self._gap_preview.setCurrentIndex(1)
+        self._gap_preview.blockSignals(False)
         self._pair_list = []
+        self._legacy_rate_support = False
+        self._tensor_first = False
         self._pair_sequence_mode = "custom"
         self._pair_strain_window = int(
             getattr(getattr(self._wizard.analysis, "params", None),
@@ -1523,12 +1571,14 @@ class ResultsPage(QWidget):
         if saved_temporal is not None and saved_pairs:
             metadata = dict(getattr(
                 self._wizard.analysis, "temporal_metadata", {}) or {})
+            self._tensor_first = bool(metadata.get("tensor_first", False))
             self._pair_list = saved_pairs
             self._pair_sequence_mode = str(metadata.get("mode", "custom"))
             self._pair_strain_window = int(metadata.get(
                 "strain_window", self._pair_strain_window))
             self._pair_mode = True
             if int(metadata.get("schema", 0)) >= 4:
+                self._legacy_rate_support = metadata.get("motion_support") != "any_observed"
                 self._pair_store = saved_temporal
                 self._pair_bulk_ready = set(range(len(saved_pairs)))
             else:
@@ -1618,9 +1668,15 @@ class ResultsPage(QWidget):
         params = analysis.params
         window = self._pair_strain_window if self._pair_mode else params.strain_window
         label = (f"Radius {params.subset_radius} px   Grid {params.subset_spacing} px   "
-                 f"Window {window} px   Span {span}   Offset {params.edge_offset} px")
+                 f"Window {window} px   Span {span + int(self._pair_mode and self._pair_sequence_mode == 'frame_mean')}   Offset {params.edge_offset} px")
+        if self._pair_mode and self._pair_sequence_mode == "frame_mean" and field == "Eeff_rate":
+            label += "   " + ("Equivalent of mean tensor" if self._tensor_first else "Mean of equivalent rates")
         dialog = QualityReport(self, FIELDS[field][0], unit, [label], self._frame,
-                               count, read, field not in _ACCUMULATED_STRAIN_FIELDS)
+                               count, read, field not in _ACCUMULATED_STRAIN_FIELDS and field not in ("corr", "valid"),
+                               unloaded=getattr(analysis, "unloaded_pairs", ()),
+                               interval=(lambda case, i: (self._pair_list[i][0] + (1 if self._pair_sequence_mode == "frame_mean" else 2),
+                                                          self._pair_list[i][1] + 1))
+                               if self._pair_mode else None)
         dialog.exec()
         dialog.deleteLater()
 
@@ -1635,7 +1691,7 @@ class ResultsPage(QWidget):
             return
 
         # 1. ── Load and display the deformed image ──────────────────
-        if idx < len(analysis.def_paths):
+        if idx < len(getattr(analysis, 'def_paths', ())):
             img = self._background_image(analysis.def_paths[idx])
 
             if img is not None:
@@ -1675,6 +1731,7 @@ class ResultsPage(QWidget):
         manual = self._scale_manual_rb.isChecked()
         for w in (self._range_min_spin, self._range_max_spin, self._range_fit_btn):
             w.setEnabled(manual)
+            w.setVisible(manual)
         if manual and self._range_min_spin.value() == self._range_max_spin.value():
             # Seed from what is on screen rather than making the user guess.
             self._fit_range_to_frame()
@@ -1751,6 +1808,13 @@ class ResultsPage(QWidget):
         """
         analysis = self._wizard.analysis
         spec = self.current_range_spec()
+        self._preview_rates = None
+        show_rates = (self._pair_mode and self._pair_sequence_mode == "frame_mean"
+                      and self._field.endswith("_rate") and self._pair_avg is not None)
+        self._gap_preview.setVisible(show_rates)
+        self._support_note.setVisible(show_rates)
+        if show_rates:
+            self._support_note.setText("No supported strain rates")
 
         # get_global_range works on the stored (pixel) arrays, but `arr` arrives
         # already converted, so the fixed scale has to be converted too or the
@@ -1779,8 +1843,38 @@ class ResultsPage(QWidget):
         cmap_name = self._cmap_combo.currentText()
 
         try:
+            display = arr
+            if show_rates:
+                support = getattr(self._pair_avg, "rate_support", None)
+                a, b = self._pair_list[self._frame]
+                n = b - a + 1
+                notes = []
+                if self._field == "Eeff_rate":
+                    notes.append("Equivalent of mean tensor" if self._tensor_first
+                                 else "Mean of equivalent rates")
+                if support is not None:
+                    partial = int(np.count_nonzero(support.values < n))
+                    notes.append(f"{partial:,} centres with partial support (minimum {n//2 + 1}/{n})"
+                                 if partial else f"Full support at all measured centres ({n} frames)")
+                else:
+                    notes.append("Legacy average. Reapply to recover partial readings.")
+                if self._gap_preview.currentIndex():
+                    display, filled = render.enclosed_rate_preview(
+                        arr, getattr(self._pair_avg, "observed_motion", self._pair_avg.valid),
+                        analysis.roi_mask,
+                        analysis.params.subset_radius, analysis.params.subset_spacing,
+                        bridge_untracked=self._gap_preview.currentIndex() == 2)
+                    if filled:
+                        self._preview_rates = display
+                    notes.append(f"{filled:,} interpolated centres (display only)")
+                    if self._gap_preview.currentIndex() == 2:
+                        notes.append("Untracked regions may be estimated.")
+                    if not hasattr(self._pair_avg, "observed_motion") and support is not None:
+                        notes.append("Reapply averages to update gap detection.")
+                self._support_note.setText("\n".join(notes))
+                self._support_note.show()
             rgba = render.field_to_rgba(
-                arr, vmin, vmax, cmap_name,
+                display, vmin, vmax, cmap_name,
                 roi_mask=analysis.roi_mask,
                 spacing=analysis.params.subset_spacing,
                 mark_out_of_range=self._clip_chk.isChecked())
@@ -1946,12 +2040,12 @@ class ResultsPage(QWidget):
         skewed = (np.isfinite(iqr) and iqr > 0 and
                   abs(summary["mean"] - summary["median"]) > 0.5 * iqr)
         self._stat_labels["Mean"].setStyleSheet(
-            f"color:{C_WARNING if skewed else C_TEXT}; font-size:10px; "
+            f"color:{C_TEXT}; font-size:10px; "
             f"font-family:'Fira Code','Cascadia Code',monospace; "
             "background:transparent; border:none;")
         self._stat_labels["Mean"].setToolTip(
             "Mean and median differ by more than half the interquartile "
-            "range.\nOutliers are pulling the mean; prefer the median."
+            "range. Check the distribution before interpreting the mean."
             if skewed else
             "Arithmetic mean. One decorrelated subset can shift it "
             "without bound.")
@@ -1992,7 +2086,11 @@ class ResultsPage(QWidget):
         short = _field_short(self._field)
         suffix = f" {unit}" if unit else ""
         if np.isfinite(val):
-            self._probe_lbl.setText(f"x={x}  y={y}\n{short} = {val:.6g}{suffix}")
+            support = getattr(result, "rate_support", None)
+            note = ""
+            if support is not None and self._field.endswith("_rate"):
+                note = f"\n{int(support[y,x])}/{result.pair_end - result.pair_start + 1} frames"
+            self._probe_lbl.setText(f"x={x}  y={y}\n{short} = {val:.6g}{suffix}{note}")
         else:
             params = analysis.params
             spacing = max(1, int(getattr(params, "subset_spacing", 1)))
@@ -2005,6 +2103,14 @@ class ResultsPage(QWidget):
                     "\n(interpolated between subset centres)")
                 return
 
+            if self._pair_mode and self._preview_rates is not None and self._field.endswith("_rate"):
+                preview = self._preview_rates
+                value = preview[y, x]
+                if not np.isfinite(value):
+                    value = _interpolate_between_subset_centres(preview, x, y, spacing, origin)
+                if value is not None and np.isfinite(value):
+                    self._probe_lbl.setText(f"x={x}  y={y}\n{short} ≈ {value:.6g}{suffix}\nInterpolated (display only)")
+                    return
             on_grid = ((x - origin) % spacing == 0 and
                        (y - origin) % spacing == 0)
             if on_grid:
@@ -2044,11 +2150,21 @@ class ResultsPage(QWidget):
     # Smoothed frame-pair sequence
     # ------------------------------------------------------------------
 
-    def _pair_button_clicked(self) -> None:
-        if not self._pair_mode and self._pair_list:
+    def _confirm_discard(self):
+        if QMessageBox.question(self, "Remove averages", "Remove the averaged sequence from this session?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            self._discard_pair_data()
+
+    def _select_timeline(self, index):
+        if bool(index) == self._pair_mode:
+            return
+        self._play_btn.setChecked(False)
+        self._scrub_timer.stop()
+        if index:
             self._resume_pair_sequence()
         else:
-            self._open_pair_dialog()
+            self._clear_pair_average()
 
     def _resume_pair_sequence(self) -> None:
         """Return to the retained temporal timeline without recalculating it."""
@@ -2070,6 +2186,8 @@ class ResultsPage(QWidget):
         self._show_pair_average()
 
     def _open_pair_dialog(self) -> None:
+        self._play_btn.setChecked(False)
+        self._scrub_timer.stop()
         analysis = self._wizard.analysis
         n = len(analysis.results)
         if n < 2:
@@ -2081,9 +2199,9 @@ class ResultsPage(QWidget):
         from strainx.ui.pages.frame_pair_dialog import FramePairDialog
         dlg = FramePairDialog(
             n, analysis.fps, self._pair_list,
-            strain_window=self._pair_strain_window,
+            strain_window=analysis.params.strain_window,
             grid_spacing=analysis.params.subset_spacing,
-            existing_mode=self._pair_sequence_mode,
+            existing_mode=self._pair_sequence_mode, tensor_first=self._tensor_first,
             parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2093,9 +2211,14 @@ class ResultsPage(QWidget):
             return
         new_window = dlg.strain_window()
         sequence_mode = dlg.sequence_mode()
-        if (pairs == self._pair_list and
+        tensor_first = dlg.rate_method.currentIndex() == 1
+        if (pairs == self._pair_list and tensor_first == self._tensor_first and
                 new_window == self._pair_strain_window and
-                sequence_mode == self._pair_sequence_mode):
+                sequence_mode == self._pair_sequence_mode and
+                (sequence_mode != "frame_mean" or
+                 (self._pair_bulk_ready and not self._legacy_rate_support))):
+            if not self._pair_mode:
+                self._resume_pair_sequence()
             self._sync_pair_ui()
             return
         self._pair_strain_window = new_window
@@ -2103,6 +2226,8 @@ class ResultsPage(QWidget):
             self._single_frame_before_pairs = max(
                 0, min(self._slider.value(), len(analysis.results) - 1))
         self._pair_list = pairs
+        self._legacy_rate_support = False
+        self._tensor_first = tensor_first
         self._pair_sequence_mode = sequence_mode
         self._pair_mode = True
         self._invalidate_pair_jobs()
@@ -2114,7 +2239,7 @@ class ResultsPage(QWidget):
         self._frame = 0
 
         self._sync_pair_ui()
-        if self._pair_sequence_mode in ("sliding", "non_overlapping"):
+        if self._pair_sequence_mode in ("frame_mean", "sliding", "non_overlapping"):
             self._begin_pair_bulk()
         self._refresh_overlay()
 
@@ -2147,6 +2272,9 @@ class ResultsPage(QWidget):
             self._clear_pair_average()
         self._invalidate_pair_jobs()
         self._pair_list = []
+        self._export_progress.hide()
+        self._legacy_rate_support = False
+        self._tensor_first = False
         self._pair_sequence_mode = "custom"
         self._pair_frame_before_single = 0
         self._sync_pair_ui()
@@ -2154,59 +2282,17 @@ class ResultsPage(QWidget):
     def _sync_pair_ui(self) -> None:
         """Show pair-sequence state while keeping its timeline interactive."""
         active = self._pair_mode
-        # Detailed green status card duplicated the timeline label and consumed
-        # most of the sidebar on long sequences.
-        self._pair_banner.setVisible(False)
-        self._pair_exit_btn.setVisible(active)
-        self._pair_clear_btn.setVisible(bool(self._pair_list))
-        self._scale_global_rb.setText("Global")
-        self._scale_global_rb.setToolTip(
-            "Fix the scale to the min/max across the whole temporal sequence."
-            if active else
-            "Fix the scale to the min/max across the whole sequence.")
-        self._pair_btn.setText(
-            "Edit temporal sequence…" if active else
-            ("Return to temporal sequence" if self._pair_list else
-             "Create temporal sequence…"))
-
-        if active:
-            n = len(self._pair_list)
-            label = ", ".join(f"{a + 1}→{b + 1}" for a, b in self._pair_list[:4])
-            if n > 4:
-                label += f", +{n - 4} more"
-            spans = [abs(b - a) for a, b in self._pair_list]
-            dt_ms = (float(np.mean(spans)) /
-                     max(float(self._wizard.analysis.fps), 1e-9) * 1e3)
-            text = (f"<b>Playing {n} smoothed pair{'s' if n != 1 else ''}</b>"
-                    f"<br>{label}"
-                    f"<br>Mean interval {dt_ms:.4g} ms"
-                    f" · spatial strain radius {self._pair_strain_window} px")
-            if len(set(spans)) > 1:
-                text += ("<br><span style='color:" + C_WARNING + "'>"
-                         "Pairs span different durations; compare velocity and "
-                         "strain rate rather than raw displacement.</span>")
-            text += ("<br>Rate is calculated from each smoothed interval. "
-                     "Green–Lagrange strain retains the accumulated selected "
-                     "history through the interval endpoint. Pair-fixed "
-                     "colour limits stay constant during playback.")
-            text += f"<br>Processing backend: {self._pair_backend_text()}."
-            if self._pair_sequence_mode in ("sliding", "non_overlapping"):
-                mode_label = ("sliding" if self._pair_sequence_mode == "sliding"
-                              else "non-overlapping")
-                if self._pair_rates_only:
-                    rate_ready = len(self._pair_rate_ready)
-                    phase = (f"calculated strain rates "
-                             f"{len(self._pair_bulk_ready)}/{n}"
-                             if self._pair_history_active else
-                             f"velocity averages {rate_ready}/{n}; "
-                             "strain rate hidden")
-                    text += (f"<br>{mode_label.title()} preprocessing: "
-                             f"{phase}.")
-                else:
-                    ready = len(self._pair_bulk_ready)
-                    text += (f"<br>{mode_label.title()} preprocessing: "
-                             f"{ready}/{n} ready for seeking and export.")
-            self._pair_banner.setText(text)
+        if not active or self._pair_avg is None:
+            self._support_note.hide()
+            self._gap_preview.hide()
+            self._preview_rates = None
+        self._timeline.setVisible(bool(self._pair_list))
+        self._timeline.setItemText(1, "Block averages" if self._pair_sequence_mode == "frame_mean"
+                                   else "Saved interval results")
+        self._timeline.setCurrentIndex(int(active))
+        self._remove_average.setEnabled(bool(self._pair_list))
+        self._pair_btn.setText("Edit averages…" if self._pair_sequence_mode == "frame_mean"
+                               and self._pair_list else "Average frames…")
 
         for w in (self._slider, self._play_btn, self._prev_btn, self._next_btn):
             w.setEnabled(True)
@@ -2218,6 +2304,7 @@ class ResultsPage(QWidget):
 
     def _invalidate_pair_jobs(self) -> None:
         """Forget work whose sequence or spatial window is no longer current."""
+        self._pending_hdf5_path = None
         old_generation = self._pair_generation
         # Running QRunnables cannot be removed from QThreadPool. Give them a
         # cooperative stop token so New Session and pair edits return promptly
@@ -2262,12 +2349,12 @@ class ResultsPage(QWidget):
         self._pair_store_dirs[self._pair_generation] = directory
         self._pair_bulk_ready.clear()
         self._pair_rate_ready.clear()
-        self._pair_rates_only = True
+        self._pair_rates_only = self._pair_sequence_mode != "frame_mean"
         self._pair_history_active = False
         self._export_progress.show()
         self._export_progress.setValue(0)
         self._export_progress.setFormat(
-            f"Temporal 0/{len(self._pair_list)} · %p%")
+            f"Temporal 0/{len(self._pair_list)}    %p%")
         for index in range(len(self._pair_list)):
             self._request_pair(index, priority=(index == self._frame))
         self._sync_pair_ui()
@@ -2285,22 +2372,6 @@ class ResultsPage(QWidget):
         from strainx.core.cuda_native import native_cuda_available
         return native_cuda_available()
 
-    def _pair_backend_text(self) -> str:
-        from strainx import CPU_ONLY
-
-        if CPU_ONLY:
-            return "multithreaded CPU"
-        if self._pair_use_gpu():
-            return "native C++/CUDA spatial derivatives"
-        if not bool(getattr(self._wizard.analysis, "prefer_gpu", False)):
-            return "multithreaded CPU (GPU disabled)"
-        if getattr(self._wizard.analysis, "last_backend", "cpu") == "gpu":
-            return "multithreaded CPU (native CUDA unavailable)"
-        from strainx.core.mac_backend import ENABLED
-        if ENABLED:
-            return "Auto · parallel CPU with Metal calibration for eligible fits"
-        return "multithreaded CPU (source analysis was CPU)"
-
     def _pair_worker_limit(self) -> int:
         analysis = self._wizard.analysis
         # A changed spatial window replays one shared accumulated-strain
@@ -2312,7 +2383,8 @@ class ResultsPage(QWidget):
             return 1
         # h5py-backed lazy fields share one open file handle. They still run off
         # the GUI thread, but concurrent reads are deliberately serialized.
-        if bool(getattr(analysis, "hdf5_lazy", False)) or self._pair_use_gpu():
+        if bool(getattr(analysis, "hdf5_lazy", False)) or (
+                self._pair_sequence_mode != "frame_mean" and self._pair_use_gpu()):
             return 1
         return max(1, min(3, (os.cpu_count() or 2) // 2 or 1))
 
@@ -2349,10 +2421,12 @@ class ResultsPage(QWidget):
             task = _PairTask(
                 self._wizard.analysis, generation, index,
                 self._pair_list[index], self._pair_strain_window,
-                self._pair_use_gpu(),
+                self._pair_sequence_mode != "frame_mean" and self._pair_use_gpu(),
                 self._pair_cancel_flag,
                 include_strain=not self._pair_rates_only,
                 include_rate=not self._pair_rates_only,
+                frame_mean=self._pair_sequence_mode == "frame_mean",
+                tensor_first=self._tensor_first,
                 cache_path=(self._pair_store.path_for(index)
                             if self._pair_store is not None else None))
             task.signals.done.connect(self._on_pair_ready)
@@ -2368,7 +2442,7 @@ class ResultsPage(QWidget):
             return
         self._export_progress.show()
         self._export_progress.setValue(max(0, min(100, int(percent))))
-        self._export_progress.setFormat(f"{message} · %p%")
+        self._export_progress.setFormat(f"{message}    %p%")
 
     def _start_temporal_history_phase(self) -> None:
         if (self._pair_history_active or not self._pair_rates_only or
@@ -2378,7 +2452,7 @@ class ResultsPage(QWidget):
         self._pair_history_active = True
         self._export_progress.setValue(0)
         self._export_progress.setFormat("Strain rates 0/"
-                                        f"{len(self._pair_list)} · %p%")
+                                        f"{len(self._pair_list)}    %p%")
         self._pair_global_ranges.clear()
         task = _TemporalHistoryTask(
             self._wizard.analysis, self._pair_generation, self._pair_list,
@@ -2396,7 +2470,7 @@ class ResultsPage(QWidget):
         if generation != self._pair_generation:
             return
         self._export_progress.setValue(max(0, min(100, int(percent))))
-        self._export_progress.setFormat(f"{message} · %p%")
+        self._export_progress.setFormat(f"{message}    %p%")
 
     @pyqtSlot(int, int)
     def _on_temporal_derived_item_ready(self, generation: int,
@@ -2473,10 +2547,20 @@ class ResultsPage(QWidget):
             ready = len(self._pair_rate_ready)
             self._export_progress.setValue(int(100 * ready / total))
             self._export_progress.setFormat(
-                f"Velocity averages {ready}/{total} · %p%")
+                f"Velocity averages {ready}/{total}    %p%")
             self._sync_pair_ui()
         elif self._pair_store is not None:
             self._pair_bulk_ready.add(index)
+            if self._pair_sequence_mode == "frame_mean":
+                count = len(self._pair_bulk_ready)
+                self._export_progress.setValue(int(100 * count / len(self._pair_list)))
+                self._export_progress.setFormat(f"Averaging {count}/{len(self._pair_list)}")
+                if count == len(self._pair_list):
+                    self._export_progress.hide()
+                    self._pair_global_ranges.clear()
+                    if self._pending_hdf5_path:
+                        path, self._pending_hdf5_path = self._pending_hdf5_path, None
+                        self._start_hdf5_worker(path)
 
         self._pair_cache[index] = result
         self._pair_cache.move_to_end(index)
@@ -2526,19 +2610,24 @@ class ResultsPage(QWidget):
         """Render the current smoothed pair on its ending-frame image."""
         analysis = self._wizard.analysis
         res = self._pair_result_at(self._frame)
+        self._preview_rates = None
         if res is None:
+            self._support_note.hide()
+            self._gap_preview.hide()
             self._pair_avg = None
             a, b = self._pair_list[self._frame]
             img = (self._background_image(analysis.def_paths[b])
-                   if b < len(analysis.def_paths) else analysis.reference_image)
+                   if b < len(getattr(analysis, 'def_paths', ())) else analysis.reference_image)
             if img is not None:
                 self._canvas.set_image(
                     img, keep_view=self._canvas._image_arr is not None,
                     display_scale=0.45)
             self._canvas.set_result_overlay_rgba(None)
+            for stat in self._stat_labels.values():
+                stat.setText("—")
             self._frame_lbl.setText(
-                f"Calculating pair {self._frame + 1} / {len(self._pair_list)}"
-                f"   ·   {a + 1}→{b + 1}…")
+                f"Calculating block {self._frame + 1} / {len(self._pair_list)}"
+                f"    {a + 1}→{b + 1}…")
             self._render_trajectories(self._frame)
             return
         self._render_pair_result(self._frame, res)
@@ -2548,10 +2637,11 @@ class ResultsPage(QWidget):
         """Render an already-computed pair; this always runs on Qt's thread."""
         analysis = self._wizard.analysis
         self._pair_avg = res
+        self._preview_rates = None
 
         a, b = self._pair_list[index]
         img = (self._background_image(analysis.def_paths[b])
-               if b < len(analysis.def_paths) else analysis.reference_image)
+               if b < len(getattr(analysis, 'def_paths', ())) else analysis.reference_image)
         if img is not None:
             keep = self._canvas._image_arr is not None
             self._canvas.set_image(
@@ -2561,14 +2651,21 @@ class ResultsPage(QWidget):
         if arr is not None and finite_values(arr).size:
             self._apply_overlay(arr)
         else:
+            self._support_note.hide()
+            self._gap_preview.hide()
             self._canvas.set_result_overlay_rgba(None)
 
         self._render_trajectories(index)
 
         self._update_stats(res)
         n = len(self._pair_list)
+        if self._pair_sequence_mode == "frame_mean":
+            kind = ("Endpoint" if self._field in _ACCUMULATED_STRAIN_FIELDS else
+                    "Sum" if self._field in ("u", "v", "mag_inc") else "Mean")
+            self._frame_lbl.setText(f"{kind} {index + 1}/{n}    Frames {a + 1}–{b + 1}")
+            return
         self._frame_lbl.setText(
-            f"Pair {index + 1} / {n}   ·   {a + 1}→{b + 1}")
+            f"Pair {index + 1} / {n}    {a + 1}→{b + 1}")
 
     def _prev_frame(self) -> None:
         self._slider.setValue(max(0, self._slider.value() - 1))
@@ -2626,6 +2723,13 @@ class ResultsPage(QWidget):
     # ------------------------------------------------------------------
 
     def _export_csv(self) -> None:
+        self._play_btn.setChecked(False)
+        if self._scrub_timer.isActive():
+            self._scrub_timer.stop()
+            self._refresh_overlay()
+        if self._pair_mode and self._pair_avg is None:
+            QMessageBox.information(self, "Export", "Wait for the current block to finish.")
+            return
         directory = QFileDialog.getExistingDirectory(self, "Export Directory")
         if not directory:
             return
@@ -2818,6 +2922,12 @@ class ResultsPage(QWidget):
             "mode": self._pair_sequence_mode,
             "strain_window": self._pair_strain_window,
         } if temporal_results is not None else {})
+        if metadata.get("mode") == "frame_mean":
+            metadata.update(semantics="inclusive_fixed_grid_blocks",
+                            tensor_first=self._tensor_first,
+                            rate_semantics=("equivalent_of_mean_tensor" if self._tensor_first
+                                            else "mean_of_valid_rates_strict_majority"),
+                            strain_semantics="accumulated_strain_at_final_frame")
         self._export_worker = ExportWorker(
             self._wizard.analysis, path,
             temporal_results=temporal_results,

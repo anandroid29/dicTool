@@ -2,6 +2,7 @@
 analysis_page.py — Step 5: Live progress during DIC analysis.
 """
 from __future__ import annotations
+from strainx.ui.theme import WARNING_STYLE
 import queue
 import os
 from pathlib import Path
@@ -34,6 +35,29 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Analysis page
 # ---------------------------------------------------------------------------
+
+class _FramePreview(QLabel):
+    """Rescale a cached frame on layout changes without reading the source again."""
+    _source = None
+
+    def show_frame(self, pixmap):
+        self._source = pixmap
+        self._fit()
+
+    def clear(self):
+        self._source = None
+        super().clear()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        if self._source is not None and self.width() > 2 and self.height() > 2:
+            self.setPixmap(self._source.scaled(
+                self.width() - 2, self.height() - 2,
+                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
 
 class AnalysisPage(QWidget):
     """Step 5 — runs DIC in background, shows live progress."""
@@ -75,25 +99,27 @@ class AnalysisPage(QWidget):
         top_lay = QHBoxLayout(top)
         top_lay.setContentsMargins(20, 0, 20, 0)
 
-        self._title = QLabel("Step 5  ·  Running analysis")
+        self._title = QLabel("Correlation in progress")
         self._title.setStyleSheet(f"color:{C_TEXT}; font-size:13px; font-weight:600;")
         top_lay.addWidget(self._title)
         top_lay.addStretch()
+        from strainx.ui.components import ControlsToggle
+        self._controls_toggle = ControlsToggle(self._set_controls_hidden)
+        top_lay.setSpacing(8)
+        top_lay.addWidget(self._controls_toggle)
         root.addWidget(top)
 
         # ── Body ──────────────────────────────────────────────────────
         body = QWidget()
         body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(60, 40, 60, 40)
-        body_lay.setSpacing(28)
-        body_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        body_lay.setContentsMargins(20, 16, 20, 16)
 
         # Frame preview
-        self._preview_lbl = QLabel()
+        self._preview_lbl = _FramePreview()
         self._preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._preview_lbl.setMinimumHeight(200)
-        self._preview_lbl.setSizePolicy(QSizePolicy.Policy.Expanding,
-                                        QSizePolicy.Policy.Expanding)
+        self._preview_lbl.setMinimumHeight(96)
+        self._preview_lbl.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                        QSizePolicy.Policy.Ignored)
         self._preview_lbl.setStyleSheet(
             f"background:{C_CARD}; border:1px solid {C_BORDER}; "
             f"border-radius:3px; color:{C_TEXT2}; font-size:13px;"
@@ -108,14 +134,14 @@ class AnalysisPage(QWidget):
         # bars together was ambiguous during ordinary analysis, where both
         # represented the same work.
         self._process_pbar = self._make_progress_bar(C_ACCENT)
-        body_lay.setSpacing(18)
+        body_lay.setSpacing(12)
         body_lay.addWidget(self._process_pbar)
 
         self._log_toggle = QPushButton("Show logs")
         self._log_toggle.setCheckable(True)
-        self._log_toggle.setFixedSize(110, 30)
+        self._log_toggle.setFixedSize(108, 32)
         self._log_toggle.toggled.connect(self._toggle_log)
-        body_lay.addWidget(self._log_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        top_lay.insertWidget(top_lay.count() - 1, self._log_toggle)
         self._log = QPlainTextEdit()
         self._log.setReadOnly(True)
         self._log.setMaximumBlockCount(200)
@@ -130,12 +156,13 @@ class AnalysisPage(QWidget):
         # Status text
         self._status_lbl = QLabel("Initialising…")
         self._status_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:12px;")
+        self._status_lbl.setWordWrap(True)
         self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body_lay.addWidget(self._status_lbl)
 
         # Stats row
         stats_row = QHBoxLayout()
-        stats_row.setSpacing(40)
+        stats_row.setSpacing(12)
         stats_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._elapsed_lbl  = _stat_label("Elapsed", "0:00")
@@ -157,9 +184,25 @@ class AnalysisPage(QWidget):
             f"border-top:1px solid {C_BORDER};}}")
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(20, 0, 20, 0)
+        foot_lay.setSpacing(10)
+
+        self._back_btn = QPushButton("← Back to parameters")
+        self._back_btn.setFixedHeight(36)
+        self._back_btn.setVisible(False)
+        self._back_btn.clicked.connect(self._go_back_to_params)
+        foot_lay.addWidget(self._back_btn)
+
         foot_lay.addStretch()
 
-        self._cancel_btn = QPushButton("■  Cancel")
+        self._retry_btn = QPushButton("Retry")
+        self._retry_btn.setProperty("class", "accent")
+        self._retry_btn.setFixedHeight(36)
+        self._retry_btn.setMinimumWidth(110)
+        self._retry_btn.setVisible(False)
+        self._retry_btn.clicked.connect(self._retry)
+        foot_lay.addWidget(self._retry_btn)
+
+        self._cancel_btn = QPushButton("Cancel")
         self._cancel_btn.setProperty("class", "danger")
         self._cancel_btn.setFixedHeight(36)
         self._cancel_btn.setMinimumWidth(110)
@@ -168,26 +211,53 @@ class AnalysisPage(QWidget):
 
         root.addWidget(footer)
 
+    def _set_controls_hidden(self, hidden):
+        for widget in (self._log_toggle, self._elapsed_lbl, self._eta, self._frames_lbl):
+            widget.setVisible(not hidden)
+        self._log.setVisible(not hidden and self._log_toggle.isChecked())
+
+    def _retry(self) -> None:
+        if not self.is_running():
+            self.on_before_show()
+            self.on_enter()
+
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _go_back_to_params(self) -> None:
+        if self.is_running():
+            return
+        go_params = getattr(self._wizard, "go_params", None)
+        if callable(go_params):
+            go_params()
+
     # ------------------------------------------------------------------
     def on_before_show(self) -> None:
         """Blank the previous run's log, thumbnail and progress before showing."""
         try:
+            self._controls_toggle.setChecked(False)
             self._process_pbar.setValue(0)
             self._log.clear()
             self._last_log_message = ""
             self._log_toggle.setChecked(False)
-            self._status_lbl.setText("")
+            self._status_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:12px;")
+            self._status_lbl.setText("Initialising…")
+            self._elapsed_lbl.findChild(QLabel, "value").setText("0:00")
+            self._frames_lbl.findChild(QLabel, "value").setText("0 / 0")
+            self._back_btn.setVisible(False)
+            self._retry_btn.setVisible(False)
+            self._cancel_btn.setVisible(True)
+            self._cancel_btn.setEnabled(True)
             self._last_thumb_idx = -1
             self._last_shown_frame = -1
-            if hasattr(self, "_log") and hasattr(self._log, "clear"):
-                self._log.clear()
+            self._eta.findChild(QLabel, "value").setText("—")
+            self._preview_lbl.clear()
+            self._preview_lbl.setText("Preparing…")
+            self._current_thumb_array = None
             if hasattr(self, "_canvas"):
                 self._canvas.clear_result_overlay()
                 self._canvas.set_streaklines(None)
-            for attr in ("_thumb", "_preview"):
-                w = getattr(self, attr, None)
-                if w is not None and hasattr(w, "clear"):
-                    w.clear()
         except Exception:
             pass
 
@@ -197,7 +267,13 @@ class AnalysisPage(QWidget):
             return
         self._process_pbar.setValue(0)
         self._last_log_message = ""
+        self._status_lbl.setStyleSheet(f"color:{C_TEXT2}; font-size:12px;")
         self._status_lbl.setText("Starting…")
+        self._elapsed_lbl.findChild(QLabel, "value").setText("0:00")
+        self._frames_lbl.findChild(QLabel, "value").setText("0 / 0")
+        self._back_btn.setVisible(False)
+        self._retry_btn.setVisible(False)
+        self._cancel_btn.setVisible(True)
         self._cancel_btn.setEnabled(True)
         self._last_thumb_idx = -1
         self._last_shown_frame = -1
@@ -213,8 +289,8 @@ class AnalysisPage(QWidget):
         use_gpu = getattr(self._wizard, "use_gpu", False)
         parametric = getattr(self._wizard, "analysis_mode", None) == "parametric"
         self._title.setText(
-            "Step 5  ·  Running parameter sweep" if parametric
-            else "Step 5  ·  Running analysis")
+            "Parameter sweep in progress" if parametric
+            else "Correlation in progress")
         self._frames_lbl.findChild(QLabel, "title").setText(
             "CONFIGURATIONS" if parametric else "FRAMES")
 
@@ -229,6 +305,9 @@ class AnalysisPage(QWidget):
         )
         self._worker_poll.start()
         self._thread.start()
+        sync_stepper = getattr(self._wizard, "sync_stepper", None)
+        if callable(sync_stepper):
+            sync_stepper()
 
     def _run_analysis(self, analysis, seed_xy, use_gpu: bool) -> None:
         try:
@@ -441,7 +520,7 @@ class AnalysisPage(QWidget):
         return bar
 
     def _toggle_log(self, visible: bool) -> None:
-        self._log.setVisible(visible)
+        self._log.setVisible(visible and not self._controls_toggle.isChecked())
         self._log_toggle.setText("Hide logs" if visible else "Show logs")
 
     def _append_log(self, message: str) -> None:
@@ -457,7 +536,7 @@ class AnalysisPage(QWidget):
             r"TEMPORAL \[(\d+)/(\d+)\]\s+([\d.]+)%\s*(.*)", message)
         if temporal:
             return (f"Temporal configuration {temporal.group(1)} of "
-                    f"{temporal.group(2)} · {temporal.group(3)}% · "
+                    f"{temporal.group(2)}    {temporal.group(3)}%    "
                     f"{temporal.group(4)}")
         if "Initializing GPU solver" in message:
             return "Preparing solver and reference frame…"
@@ -475,9 +554,9 @@ class AnalysisPage(QWidget):
             r"\[(\d+)/(\d+)\]\s*r=(\d+)\s+g=(\d+)\s+"
             r"([\d.]+)%\s*(.*)", message)
         if match:
-            return (f"Case {match.group(1)} of {match.group(2)} · "
-                    f"radius {match.group(3)} px · grid {match.group(4)} px · "
-                    f"{match.group(5)}% · {match.group(6).strip()}")
+            return (f"Case {match.group(1)} of {match.group(2)}    "
+                    f"radius {match.group(3)} px    grid {match.group(4)} px    "
+                    f"{match.group(5)}%    {match.group(6).strip()}")
         return message
 
     def _show_frame_thumbnail(self, idx: int) -> None:
@@ -519,7 +598,7 @@ class AnalysisPage(QWidget):
                     )
                     roi_pixels = thumb_mask > 0
                     if roi_pixels.any():
-                        cyan = np.array([0, 150, 255], dtype=np.float32)
+                        cyan = np.array([109, 189, 201], dtype=np.float32)
                         rgb[roi_pixels] = (
                             rgb[roi_pixels].astype(np.float32) * 0.55
                             + cyan * 0.45
@@ -535,7 +614,7 @@ class AnalysisPage(QWidget):
                 self._current_thumb_array.data, w, h, w * 3,
                 QImage.Format.Format_RGB888,
             )
-            self._preview_lbl.setPixmap(QPixmap.fromImage(qimg))
+            self._preview_lbl.show_frame(QPixmap.fromImage(qimg))
         except Exception:
             import traceback
             traceback.print_exc()
@@ -558,8 +637,20 @@ class AnalysisPage(QWidget):
     @pyqtSlot()
     def _on_finished(self) -> None:
         self._timer.stop()
-        self._process_pbar.setValue(1000)
         self._cancel_btn.setEnabled(False)
+        self._cancel_btn.setVisible(False)
+        sync_stepper = getattr(self._wizard, "sync_stepper", None)
+        if callable(sync_stepper):
+            sync_stepper()
+        if self._stop_requested:
+            self._controls_toggle.setChecked(False)
+            self._status_lbl.setStyleSheet(WARNING_STYLE)
+            self._status_lbl.setText(
+                "Analysis cancelled. You can go back to adjust parameters or retry.")
+            self._back_btn.setVisible(True)
+            self._retry_btn.setVisible(True)
+            return
+        self._process_pbar.setValue(1000)
         if getattr(self._wizard, "analysis_mode", None) == "parametric":
             sweep = self._wizard.parametric_sweep
             n = len(sweep.cases) if sweep is not None else 0
@@ -583,19 +674,27 @@ class AnalysisPage(QWidget):
     def _on_error(self, msg: str) -> None:
         self._timer.stop()
         self._cancel_btn.setEnabled(False)
+        self._cancel_btn.setVisible(False)
+        self._back_btn.setVisible(True)
+        self._retry_btn.setVisible(True)
+        self._controls_toggle.setChecked(False)
+        self._log_toggle.setChecked(True)
+        sync_stepper = getattr(self._wizard, "sync_stepper", None)
+        if callable(sync_stepper):
+            sync_stepper()
         self._status_lbl.setText(f"Error: {msg}")
-        self._status_lbl.setStyleSheet(f"color:{C_DANGER}; font-size:12px;")
+        self._status_lbl.setStyleSheet(WARNING_STYLE)
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.critical(self, "Analysis failed", msg)
 
     def _cancel(self) -> None:
+        self._stop_requested = True
         if getattr(self._wizard, "analysis_mode", None) == "parametric":
             output = getattr(self._wizard, "parametric_output_directory", "")
             if output:
                 Path(output, "STOP_AFTER_CURRENT").write_text(
                     "Stop after the active radius/spacing correlation.\n",
                     encoding="utf-8")
-            self._stop_requested = True
             self._cancel_btn.setEnabled(False)
             self._status_lbl.setText(
                 "Stop requested — finishing the current correlation checkpoint…")

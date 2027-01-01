@@ -43,17 +43,17 @@ C_ACCENT_G = "#74a6c9"
 # ── Status ─────────────────────────────────────────────────────────────
 # Muted so that a warning reads as information rather than an alarm, and so no
 # status colour is mistaken for part of a field being displayed.
-C_SUCCESS  = "#6a9c74"
-C_WARNING  = "#c2954f"
-C_DANGER   = "#bf6259"
+C_SUCCESS  = "#c5cacf"
+C_WARNING  = "#ed8585"
+C_DANGER   = "#b54646"
 
 # ── Type ───────────────────────────────────────────────────────────────
 C_TEXT     = "#e6e8ea"
 C_TEXT2    = "#a2a8ad"
-C_TEXT3    = "#6b7378"
+C_TEXT3    = "#90979c"
 
-C_RUN      = "#4f7d5a"
-C_RUN_H    = "#5e9169"
+C_RUN      = C_ACCENT
+C_RUN_H    = C_ACCENT_G
 
 # ── Geometry ───────────────────────────────────────────────────────────
 # One radius for the whole interface. Small: a 2 px corner reads as a machined
@@ -89,32 +89,48 @@ QMainWindow, QDialog {{
     background: {C_BG};
 }}
 
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollArea > QWidget > QWidget {{
+    background: transparent;
+}}
+QAbstractScrollArea::corner {{
+    background: {C_SURFACE};
+    border: none;
+}}
+
 /* ── Scrollbars ─────────────────────────────────────────────────────── */
 QScrollBar:vertical {{
     background: {C_SURFACE};
-    width: 6px;
+    width: 8px;
     border-radius: {RADIUS};
+    margin: 2px 1px;
 }}
 QScrollBar::handle:vertical {{
     background: {C_BORDER};
     border-radius: {RADIUS};
-    min-height: 30px;
+    min-height: 28px;
 }}
 QScrollBar::handle:vertical:hover {{ background: {C_ACCENT}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 
 QScrollBar:horizontal {{
     background: {C_SURFACE};
-    height: 6px;
+    height: 8px;
     border-radius: {RADIUS};
+    margin: 1px 2px;
 }}
 QScrollBar::handle:horizontal {{
     background: {C_BORDER};
     border-radius: {RADIUS};
-    min-width: 30px;
+    min-width: 28px;
 }}
 QScrollBar::handle:horizontal:hover {{ background: {C_ACCENT}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
 
 /* ── Buttons ────────────────────────────────────────────────────────── */
 QPushButton {{
@@ -132,7 +148,14 @@ QPushButton:hover {{
     color: #ffffff;
 }}
 QPushButton:pressed  {{ background: {C_SURFACE}; }}
-QPushButton:disabled {{ background: {C_SURFACE}; color: {C_TEXT3}; border-color: {C_SURFACE}; }}
+QPushButton:checked  {{
+    background: {C_ACCENT};
+    border-color: {C_ACCENT};
+    color: #ffffff;
+    font-weight: 600;
+}}
+QPushButton:checked:hover {{ background: {C_ACCENT_G}; border-color: {C_ACCENT_G}; }}
+QPushButton:disabled {{ background: {C_SURFACE}; color: {C_TEXT3}; border-color: {C_RAISED}; }}
 
 QPushButton[class="accent"] {{
     background: {C_ACCENT};
@@ -203,6 +226,11 @@ QSpinBox, QDoubleSpinBox {{
     font-size: 12px;
 }}
 QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {C_ACCENT}; }}
+QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    background: {C_BG};
+    color: {C_TEXT3};
+    border-color: {C_RAISED};
+}}
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     border: none;
@@ -210,6 +238,7 @@ QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     width: 18px;
 }}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ color: {C_TEXT2}; }}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ color: {C_TEXT2}; }}
 
 QComboBox {{
     background: {C_SURFACE};
@@ -219,14 +248,22 @@ QComboBox {{
     padding: 5px 10px;
     font-size: 12px;
 }}
+QComboBox:hover {{ border-color: {C_ACCENT}; }}
 QComboBox:focus {{ border-color: {C_ACCENT}; }}
+QComboBox:disabled {{
+    background: {C_BG};
+    color: {C_TEXT3};
+    border-color: {C_RAISED};
+}}
 QComboBox::drop-down {{ border: none; width: 20px; }}
 QComboBox QAbstractItemView {{
     background: {C_CARD};
     color: {C_TEXT};
     border: 1px solid {C_BORDER};
     selection-background-color: {C_ACCENT};
+    selection-color: #ffffff;
     outline: none;
+    padding: 2px;
 }}
 
 /* ── Sliders ────────────────────────────────────────────────────────── */
@@ -355,7 +392,7 @@ QHeaderView::section {{
     text-transform: uppercase;
     letter-spacing: 0.5px;
 }}
-QTableWidget::item:selected {{ background: #1e3a70; color: {C_TEXT}; }}
+QTableWidget::item:selected {{ background: {C_ACCENT_D}; color: {C_TEXT}; }}
 
 /* ── Menu bar ───────────────────────────────────────────────────────── */
 QMenuBar {{
@@ -415,3 +452,9 @@ QListWidget::item:hover {{ background: {C_RAISED}; }}
 /* ── Splitter ───────────────────────────────────────────────────────── */
 QSplitter::handle {{ background: {C_BORDER}; }}
 """
+
+
+WARNING_STYLE = (
+    "background:#301f21; color:#ffabab; border:1px solid #93474a;"
+    "border-radius:2px; font-size:12px; padding:6px;"
+)

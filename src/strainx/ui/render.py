@@ -531,3 +531,62 @@ def compose_grid(panels: Sequence[np.ndarray], rows: int, cols: int,
         x = gap + c * (cell_w + gap)
         canvas[y:y + cell_h, x:x + cell_w] = fit_into(p, cell_w, cell_h, bg)
     return canvas
+
+
+def enclosed_rate_preview(field, motion, roi, origin, spacing, *, bridge_untracked=False):
+    """Solve the discrete Laplace equation only inside small, supported holes.
+
+    Never bridge an ROI cut or exterior. By default every missing centre
+    must have been tracked in at least one source frame. More permissive
+    reconstruction requires explicit selection in the viewer.
+    """
+    import cv2
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    step = max(1, int(spacing))
+    lattice = np.s_[origin::step, origin::step]
+    data = np.asarray(field)
+    grid = data[lattice]
+    if not grid.size or motion is None:
+        return field, 0
+    measured = np.isfinite(grid)
+    supported = (np.ones_like(measured) if bridge_untracked
+                 else np.asarray(motion, bool)[lattice].copy())
+    if roi is not None:
+        supported &= np.asarray(roi, bool)[lattice]
+        measured &= np.asarray(roi, bool)[lattice]
+    missing = (~measured).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(missing, connectivity=8)
+    allowed = stats[:, cv2.CC_STAT_AREA] <= (256 if bridge_untracked else 64)
+    allowed[0] = False
+    if roi is not None and step > 1:
+        # A narrow exclusion can run between adjacent centres. A stencil
+        # must not use samples across that cut, even in the wider preview.
+        kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (2 * step + 1, 2 * step + 1))
+        interior = cv2.erode(np.asarray(roi, dtype=np.uint8), kernel)
+        supported &= interior[lattice].astype(bool)
+    allowed[labels[~supported & ~measured]] = False
+    allowed[labels[[0, -1], :]] = False
+    allowed[labels[:, [0, -1]]] = False
+    # Limit propagation distance even in the optional untracked preview.
+    max_depth = 6 if bridge_untracked else 3
+    allowed[labels[cv2.distanceTransform(missing, cv2.DIST_L1, 3) > max_depth]] = False
+    y, x = np.nonzero(allowed[labels])
+    if not y.size:
+        return field, 0
+    nodes = np.arange(y.size)
+    ids = np.full(grid.shape, -1, np.int32)
+    ids[y, x] = nodes
+    yy = y[:, None] + np.array([-1, 0, 1, 0])
+    xx = x[:, None] + np.array([0, 1, 0, -1])
+    neighbours = ids[yy, xx]
+    known = neighbours < 0
+    rhs = np.where(known, grid[yy, xx], 0.).sum(axis=1, dtype=float)
+    rows, directions = np.nonzero(~known)
+    matrix = coo_matrix((np.r_[np.full(y.size, 4.), -np.ones(rows.size)],
+                         (np.r_[nodes, rows], np.r_[nodes, neighbours[rows, directions]])),
+                        shape=(y.size, y.size)).tocsr()
+    preview = data.astype(np.float32, copy=True)
+    preview[lattice][y, x] = spsolve(matrix, rhs)
+    return preview, y.size

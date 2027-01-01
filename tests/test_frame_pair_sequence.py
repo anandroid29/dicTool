@@ -42,18 +42,12 @@ def _wait_until(predicate, timeout=3.0):
     return bool(predicate())
 
 
-def test_bulk_sliding_pairs_advance_one_frame():
-    dialog = FramePairDialog(10, fps=1000.0)
-    dialog._bulk_from.setValue(1)
-    dialog._bulk_to.setValue(10)
+def test_only_consecutive_blocks_are_offered():
+    dialog = FramePairDialog(11, fps=1000.0)
     dialog._bulk_span.setValue(3)
-
-    dialog._add_bulk(overlap=True)
-
-    assert dialog.pairs() == [
-        (0, 3), (1, 4), (2, 5), (3, 6), (4, 7), (5, 8), (6, 9)
-    ]
-    assert dialog.sequence_mode() == "sliding"
+    assert dialog.pairs() == [(0, 2), (3, 5), (6, 8)]
+    assert "Frames 10–11 excluded" in dialog._range_note.text()
+    assert not any("sliding" in b.text().lower() for b in dialog.findChildren(QPushButton))
     dialog.close()
 
 
@@ -63,21 +57,22 @@ def test_bulk_non_overlapping_pairs_are_contiguous_without_skips():
     dialog._bulk_to.setValue(10)
     dialog._bulk_span.setValue(3)
 
-    dialog._add_bulk(overlap=False)
+    dialog._rebuild_pairs()
 
-    assert dialog.pairs() == [(0, 3), (3, 6), (6, 9)]
-    assert dialog.sequence_mode() == "non_overlapping"
+    assert dialog.pairs() == [(0, 2), (3, 5), (6, 8)]
+    assert dialog.sequence_mode() == "frame_mean"
     dialog.close()
 
 
-def test_pair_dialog_keeps_an_independent_spatial_strain_window():
-    dialog = FramePairDialog(
-        10, fps=1000.0, strain_window=12, grid_spacing=3)
-
-    assert dialog.strain_window() == 12
-    dialog._strain_window.setValue(21)
-    assert dialog.strain_window() == 21
-    assert "15 nominal grid points" in dialog._strain_note.text()
+def test_average_uses_original_fit_and_covers_all_100_frames():
+    dialog = FramePairDialog(100, fps=30, strain_window=3, grid_spacing=4)
+    dialog._bulk_span.setValue(2)
+    assert dialog.strain_window() == 4
+    assert len(dialog.pairs()) == 50
+    assert dialog.pairs()[-1] == (98, 99)
+    assert dialog._range_note.isHidden()
+    dialog._bulk_to.setValue(1)
+    assert not dialog._ok_btn.isEnabled()
     dialog.close()
 
 
@@ -494,18 +489,13 @@ def test_marker_graph_offers_all_families_and_computes_on_demand():
     page.close()
 
 
-def test_sidebar_export_buttons_and_marker_order_are_compact_but_unclipped():
-    analysis = DICAnalysis()
-    page = ResultsPage(SimpleNamespace(analysis=analysis, new_session=lambda: None))
-    video_button = next(
-        button for button in page.findChildren(QPushButton)
-        if button.text() == "Video / image sequence…")
-
-    assert video_button.height() == 34
-    assert video_button.parentWidget().layout().spacing() == 0
-    sidebar_layout = page._marker_panel.parentWidget().layout()
-    assert sidebar_layout.indexOf(page._marker_panel) > sidebar_layout.indexOf(
-        page._pair_clear_btn)
+def test_results_export_menu_groups_output_formats():
+    page = ResultsPage(SimpleNamespace(analysis=DICAnalysis(), new_session=lambda: None))
+    actions = [a.text() for a in page._export_btn.menu().actions() if not a.isSeparator()]
+    assert len(actions) == 4
+    assert sum("CSV" in a for a in actions) == 2
+    assert any("HDF5" in a for a in actions)
+    assert any("Video" in a for a in actions)
     page.close()
 
 
@@ -876,3 +866,165 @@ def test_video_renderer_reads_temporal_results_and_pair_endpoint(tmp_path):
         analysis, spec, str(tmp_path / "temporal.png"),
         results=sequence, pairs=[(0, 2)])
     assert os.path.isfile(os.path.join(output, "frame_00000.png"))
+
+
+def test_fixed_grid_block_means_match_samples_and_reload(tmp_path):
+    from strainx.core.temporal import frame_mean
+    a = DICAnalysis()
+    a.fps = 100
+    a._roi_mask = np.ones((12, 12), bool)
+    a.results = []
+    for value in (1., 5., 3., 7.):
+        f = _increment((12, 12), 1, 1, lambda x, y: x*0 + value, lambda x, y: y*0)
+        for name in ('Exx_rate','Exy_rate','Eyy_rate','Eeff_rate','Exx_gl','Exy_gl','Eyy_gl','Eeff_gl'):
+            setattr(f, name, f.u.copy())
+        a.results.append(f)
+    a.results[0].valid[1, 1] = False
+    result = frame_mean(a, 0, 1, [False])
+    assert np.isnan(result.Eeff_rate[1,1])
+    assert result.Eeff_rate[2,2] == 3
+    assert result.Eeff_gl[2,2] == 5
+    assert result.Vx[2,2] == 300
+    assert result.elapsed == pytest.approx(.02)
+    page = ResultsPage(SimpleNamespace(analysis=a, new_session=lambda: None))
+    page._pair_list = [(0,1), (2,3)]
+    page._pair_sequence_mode = 'frame_mean'
+    page._pair_mode = True
+    page._begin_pair_bulk()
+    assert _wait_until(lambda: len(page._pair_bulk_ready) == 2)
+    assert page._pair_store[1].Eeff_rate[2,2] == 5
+    assert page._pair_avg.Eeff_rate[2,2] == 3
+    assert 'Mean 1/2' in page._frame_lbl.text()
+    path = str(tmp_path/'means.h5')
+    a.export_hdf5(path, temporal_results=page._pair_store, temporal_pairs=page._pair_list,
+                  temporal_metadata={'mode':'frame_mean'})
+    b = DICAnalysis()
+    b.load_hdf5(path)
+    assert b.temporal_metadata['mode'] == 'frame_mean'
+    assert b.temporal_metadata["motion_support"] == "any_observed"
+    assert b.temporal_results[0].observed_motion[1, 1]
+    assert not b.temporal_results[0].valid[1, 1]
+    assert b.temporal_results[0].rate_support[2,2] == 2
+    assert b.temporal_results[0].Eeff_rate[2,2] == 3
+    assert b.temporal_results[0].Vx[2,2] == 300
+    page.shutdown()
+    page.close()
+
+
+def test_export_layout_switch_does_not_reset_range_or_overlay_editors():
+    dlg = VideoExportDialog({"u": ("Horizontal displacement", "px")}, ["turbo"], 20,
+                            "u", "turbo")
+    dlg.show()
+    dlg.last.setValue(13)
+    for n in (3, 1, 4, 1):
+        dlg.cols.setValue(n)
+        dlg._panel_select.setCurrentIndex(n - 1)
+        APP.processEvents()
+        assert dlg._panel_lay.count() == n
+        assert [i for i, e in enumerate(dlg._editors) if e.isVisible()] == [n-1]
+        assert dlg.last.value() == 13
+    dlg.close()
+
+
+def test_sweep_holds_only_complete_blocks(tmp_path):
+    import h5py
+    from strainx.core.parametric import ParametricCase, ParametricSweep
+    path = tmp_path / "correlation.h5"
+    with h5py.File(path, "w") as handle:
+        handle.attrs["fps"] = 10
+        frames = handle.create_group("correlations")
+        for index, value in enumerate((1, 3, 7, 9, 99)):
+            frame = frames.create_group(f"frame_{index:06d}")
+            frame.attrs["field_shape"] = (2, 2)
+            frame.attrs["image_path"] = str(index)
+            frame["valid_indices"] = [0, 1]
+            frame["u"] = [value, value]
+            frame["v"] = [0, 0]
+    case = ParametricCase(path, 1, 1, 5, 1, 0)
+    sweep = ParametricSweep([case], manifest_path=None, reference_image="",
+                            strain_windows=(), temporal_spans=(2,))
+    for i, expected, endpoint in ((1, 20, 1), (2, 20, 1), (3, 80, 3), (4, 80, 3)):
+        field, image = sweep.frame_data(0, i, "Vx", temporal_span=2)
+        assert image == str(endpoint)
+        np.testing.assert_equal(field.values, [expected, expected])
+
+
+def test_mean_rate_uses_shared_majority_and_preserves_endpoint():
+    from strainx.core.temporal import frame_mean
+    a = DICAnalysis()
+    a.fps = 100
+    a.results = []
+    for value in (1., 3., 8., 100., 200.):
+        f = _increment((12, 12), 1, 1, lambda x, y: x*0 + value, lambda x, y: y*0)
+        for name in ('Exx_rate','Exy_rate','Eyy_rate','Eeff_rate','Exx_gl','Exy_gl','Eyy_gl','Eeff_gl'):
+            setattr(f, name, f.u.copy())
+        if value >= 100:
+            f.Exy_rate[2, 2] = np.nan
+        if value >= 8:
+            f.valid[3, 3] = False
+        a.results.append(f)
+    mean = frame_mean(a, 0, 4, [False])
+    assert mean.rate_support[2, 2] == 3
+    assert mean.Eeff_rate[2, 2] == 4
+    assert mean.Eeff_gl[2, 2] == 200
+    assert np.isnan(mean.Eeff_rate[3, 3])
+
+
+def test_enclosed_rate_preview_recovers_plane_only_with_motion_and_roi():
+    from strainx.ui.render import enclosed_rate_preview
+    y, x = np.indices((25, 25))
+    field = (2*x + y).astype(float)
+    field[4:7, 4:7] = np.nan
+    field[:2, 14] = np.nan
+    field[10:20, 10:20] = np.nan
+    motion = np.ones_like(field, bool)
+    roi = motion.copy()
+    result, count = enclosed_rate_preview(field, motion, roi, 0, 1)
+    assert count == 9 and result[5, 5] == 15
+    assert np.isnan(field[5, 5]) and np.isnan(result[1, 14]) and np.isnan(result[14, 14])
+    for mask in (motion, roi):
+        mask[5, 5] = False
+        assert enclosed_rate_preview(field, motion, roi, 0, 1)[1] == 0
+        mask[5, 5] = True
+
+
+def test_tensor_mean_cancels_reversal_and_keeps_motion_evidence(tmp_path):
+    from strainx.core.temporal import frame_mean, load_temporal_result
+    from strainx.core.strain import von_mises_equivalent
+    a = DICAnalysis()
+    a.fps = 100
+    a.results = []
+    for value in (2., -2., 1., -1., 0.):
+        f = _increment((12, 12), 1, 1, lambda x, y: x*0 + value, lambda x, y: y*0)
+        f.Exx_rate, f.Exy_rate, f.Eyy_rate = f.u, f.v, f.v
+        f.Eeff_rate = von_mises_equivalent(f.u, f.v, f.v)
+        if value != 0:
+            f.valid[5, 5] = False
+        a.results.append(f)
+    scalar = frame_mean(a, 0, 4, [False])
+    tensor = frame_mean(a, 0, 4, [False], tensor_first=True)
+    assert scalar.Eeff_rate[4, 4] == pytest.approx(1.2 * 2 / np.sqrt(3))
+    assert tensor.Eeff_rate[4, 4] == 0
+    assert np.isnan(tensor.Eeff_rate[5, 5])
+    assert not tensor.valid[5, 5] and tensor.observed_motion[5, 5]
+    path = str(tmp_path / "block.npz")
+    save_temporal_result(path, tensor)
+    restored = load_temporal_result(path)
+    assert restored.observed_motion[5, 5] and not restored.valid[5, 5]
+
+
+def test_untracked_preview_never_overwrites_data_or_fills_roi_cut():
+    from strainx.ui.render import enclosed_rate_preview
+    data = np.full((31, 31), np.nan)
+    data[1::2, 1::2] = 4.
+    data[9:22:2, 9:22:2] = np.nan
+    motion = np.isfinite(data)
+    roi = np.ones_like(motion)
+    assert enclosed_rate_preview(data, motion, roi, 1, 2)[1] == 0
+    preview, n = enclosed_rate_preview(data, motion, roi, 1, 2, bridge_untracked=True)
+    assert n == 49 and preview[15, 15] == 4 and np.isnan(data[15, 15])
+    roi[15, 15] = False
+    assert enclosed_rate_preview(data, motion, roi, 1, 2, bridge_untracked=True)[1] == 0
+    roi[15, 15] = True
+    roi[15, 16] = False
+    assert enclosed_rate_preview(data, motion, roi, 1, 2, bridge_untracked=True)[1] == 0

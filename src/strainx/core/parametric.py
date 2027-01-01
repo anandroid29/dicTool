@@ -354,7 +354,6 @@ class ParametricSweep:
         self.temporal_spans = tuple(temporal_spans) or (1,)
         self.frame_count = min(case.frame_count for case in cases)
         self._refresh_cache_capabilities()
-        self._temporal_analyses = OrderedDict()
         self._temporal_results = OrderedDict()
         self._temporal_disk_lock = threading.RLock()
 
@@ -411,7 +410,7 @@ class ParametricSweep:
                 if not selected.name.endswith(".temporal.h5"):
                     raise ValueError("Cannot locate the correlation cache for this temporal file.")
                 selected = selected.with_name(
-                    selected.name.removesuffix(".temporal.h5") + ".h5")
+                    selected.name.removesuffix(".temporal.h5").removesuffix(".mean").removesuffix(".mean2") + ".h5")
             elif "sweep_cache_schema" not in handle.attrs:
                 if selected.name != "_sweep_source.h5":
                     raise ValueError("This is not a parametric sweep cache.")
@@ -523,7 +522,6 @@ class ParametricSweep:
         existing = {case.path for case in self.cases}
         self.cases.extend(case for case in other.cases if case.path not in existing)
         self.frame_count = min(case.frame_count for case in self.cases)
-        self._temporal_analyses.clear()
         self._temporal_results.clear()
         self._refresh_cache_capabilities()
 
@@ -577,61 +575,6 @@ class ParametricSweep:
             cached_values = cached[field][:].astype(np.float32, copy=False)
         return CompactField(shape, indices, cached_values), image_path
 
-    def _temporal_analysis(self, case_index: int):
-        """Build the existing material-path calculator over a lazy cache.
-
-        Fields stay compact; the analysis only expands values it samples while
-        composing a temporal window.
-        """
-        if case_index in self._temporal_analyses:
-            self._temporal_analyses.move_to_end(case_index)
-            return self._temporal_analyses[case_index]
-        from types import SimpleNamespace
-        from .analysis import DICAnalysis
-        from .compact_field import CompactMask
-        from .rg_dic import DICParams
-
-        case = self.cases[case_index]
-        results = []
-        with h5py.File(case.path, "r") as handle:
-            roi = handle["roi_mask"][:].astype(bool)
-            origin = (handle["strain_origin_mask"][:].astype(bool)
-                      if "strain_origin_mask" in handle else roi)
-            fps = float(handle.attrs.get("fps", 1.0))
-            offset = int(handle.attrs.get("edge_offset", 0))
-            strain_start = int(handle.attrs.get("strain_start_frame", 0))
-            frames = handle["correlations"]
-            first = frames["frame_000000"]
-            shape = tuple(int(v) for v in first.attrs["field_shape"])
-            empty = CompactField.empty(shape)
-            results.append(SimpleNamespace(u=empty, v=empty,
-                                           valid=CompactMask(shape, np.zeros(0, np.uint32)),
-                                           elapsed=1.0 / max(fps, 1e-9)))
-            for frame_index in range(case.frame_count):
-                group = frames[f"frame_{frame_index:06d}"]
-                indices = group["valid_indices"][:].astype(
-                    np.uint32, copy=False)
-                results.append(SimpleNamespace(
-                    u=self._compact(group, "u", shape, indices),
-                    v=self._compact(group, "v", shape, indices),
-                    valid=CompactMask(shape, indices),
-                    elapsed=float(group.attrs.get(
-                        "elapsed_s", 1.0 / max(fps, 1e-9)))))
-        analysis = DICAnalysis()
-        analysis.results = results
-        analysis._roi_mask = roi
-        analysis._strain_origin_mask = origin
-        analysis.fps = fps
-        analysis.strain_start_frame = strain_start
-        analysis.params = DICParams(
-            subset_radius=case.subset_radius,
-            subset_spacing=case.grid_spacing, edge_offset=offset,
-            strain_window=max(int(getattr(case, "grid_spacing", 1)), 1))
-        self._temporal_analyses[case_index] = analysis
-        while len(self._temporal_analyses) > 1:
-            self._temporal_analyses.popitem(last=False)
-        return analysis
-
     def _temporal_frame_data(self, case_index: int, frame_index: int,
                              field: str, strain_window: int, span: int, *,
                              cancel_flag: list | None = None,
@@ -640,6 +583,8 @@ class ParametricSweep:
         frame = max(0, min(int(frame_index), case.frame_count - 1))
         if frame + 1 < int(span):
             raise ValueError("Insufficient temporal history for this frame.")
+        # Keep the latest complete block as the timeline advances.
+        frame = ((frame + 1) // span) * span - 1
         key = (int(case_index), frame, int(strain_window), int(span), field)
         cached = self._temporal_results.get(key)
         if cached is not None:
@@ -651,22 +596,80 @@ class ParametricSweep:
             self._temporal_results[key] = {field: disk_cached}
             self._trim_temporal_memory_cache()
             return disk_cached, self._temporal_image_path(case, frame)
-        analysis = self._temporal_analysis(int(case_index))
-        result = analysis.pair_kinematics(
-            frame + 1 - int(span), frame + 1,
-            strain_window=int(strain_window),
-            include_strain=(field == "Eeff_gl"),
-            include_rate=(field == "Eeff_rate"),
-            cancel_flag=cancel_flag, progress_cb=progress_cb)
-        fields = self._compact_temporal_fields(
-            result, include_rate=(field == "Eeff_rate"),
-            include_strain=(field == "Eeff_gl"))
-        if field not in fields:
-            raise ValueError(f"{field} is unavailable for temporal averages.")
+        fields = self._block_fields(case_index, frame, strain_window, span, field,
+                                    cancel_flag, progress_cb)
         self._save_temporal_disk(case, frame, strain_window, span, fields)
         self._temporal_results[key] = fields
         self._trim_temporal_memory_cache()
         return fields[field], self._temporal_image_path(case, frame)
+
+    def _block_fields(self, case_index, end, window, span, field, cancel=None, report=None,
+                      should_stop=None):
+        """Read only the requested fields, opening each source once per block."""
+        from contextlib import ExitStack
+        from .temporal import fixed_grid_mean, supported_rates
+
+        case = self.cases[case_index]
+        both = field in (None, "magnitude", "Veff")
+        needed = ["u", "v"] if both else [{"Vx": "u", "Vy": "v"}.get(field, field)]
+        if field is None:
+            needed.extend(("Eeff_rate", "Eeff_gl"))
+        values = {}
+        with ExitStack() as files:
+            raw = files.enter_context(h5py.File(case.path, "r"))
+            fps = float(raw.attrs.get("fps", 1.0))
+            if any(name in self.DERIVED_FIELDS for name in needed):
+                if case_index not in self._derived_cases:
+                    raise ValueError("Build the strain cache before averaging strain fields.")
+                derived = files.enter_context(h5py.File(case.derived_path, "r"))
+                effective = max(int(window), case.grid_spacing)
+                fitted = derived[f"windows/w{effective:04d}/frames"]
+
+            def samples(name, column):
+                start = end if name == "Eeff_gl" else end - span + 1
+                for i in range(start, end + 1):
+                    if cancel is not None and cancel[0]:
+                        raise RuntimeError("Temporal calculation cancelled.")
+                    if should_stop and should_stop():
+                        raise KeyboardInterrupt
+                    key = f"frame_{i:06d}"
+                    frame = raw["correlations"][key]
+                    shape = tuple(frame.attrs["field_shape"])
+                    idx = frame["valid_indices"][:]
+                    if name == "valid":
+                        yield CompactField(shape, idx, np.ones(idx.size, np.float32))
+                    else:
+                        source = fitted[key] if name in self.DERIVED_FIELDS else frame
+                        yield self._compact(source, name, shape, idx)
+                    if report:
+                        report((column + (i - start + 1) / (end - start + 1)) /
+                               len(needed), "Averaging frames")
+
+            for index, name in enumerate(needed):
+                if name == "Eeff_rate":
+                    def observations():
+                        for data in samples(name, index):
+                            yield data.indices, [data.values]
+                    shape = tuple(raw["correlations"][f"frame_{end:06d}"].attrs["field_shape"])
+                    (idx, means), counts = supported_rates(observations(), shape, span)
+                    values[name] = CompactField(shape, idx, means[0])
+                    values["rate_support"] = counts
+                else:
+                    values[name] = fixed_grid_mean(samples(name, index))
+
+        if both:
+            x, y = values["u"], values["v"]
+            idx, a, b = np.intersect1d(x.indices, y.indices, assume_unique=True,
+                                        return_indices=True)
+            values["magnitude"] = CompactField(x.shape, idx, np.hypot(x.values[a], y.values[b]))
+            values["valid"] = CompactField(x.shape, idx, np.ones(idx.size, np.float32))
+        for name, velocity in (("u", "Vx"), ("v", "Vy"), ("magnitude", "Veff")):
+            if name in values:
+                if field in (None, velocity):
+                    values[velocity] = values[name].scaled(fps)
+                if field in (None, name):
+                    values[name] = values[name].scaled(span)
+        return values if field is None else {field: values[field]}
 
     @staticmethod
     def _compact_temporal_fields(result, *, include_rate: bool = True,
@@ -715,7 +718,7 @@ class ParametricSweep:
                             should_stop=None) -> None:
         """Fill missing temporal sidecars for all requested configurations."""
         total = len(windows) * sum(
-            max(0, case.frame_count - int(span) + 1)
+            case.frame_count // int(span)
             for case in self.cases for span in spans if int(span) > 1)
         done = 0
         for case_index, case in enumerate(self.cases):
@@ -725,7 +728,7 @@ class ParametricSweep:
                     continue
                 for window_value in windows:
                     window = int(window_value)
-                    for frame in range(span - 1, case.frame_count):
+                    for frame in range(span - 1, case.frame_count, span):
                         if should_stop is not None and should_stop():
                             raise KeyboardInterrupt
                         if not self._temporal_disk_has_fields(
@@ -737,18 +740,8 @@ class ParametricSweep:
                                          f"Computing temporal span {span}, "
                                          f"window {window}, frame "
                                          f"{frame + 1}/{case.frame_count}")
-                            analysis = self._temporal_analysis(case_index)
-                            def report_inner(fraction: float, message: str) -> None:
-                                if progress is not None:
-                                    progress(
-                                        (done + 0.95 * max(0.0, min(
-                                            1.0, float(fraction)))) /
-                                        max(1, total), message)
-                            result = analysis.pair_kinematics(
-                                frame + 1 - span, frame + 1,
-                                strain_window=window, include_strain=True,
-                                include_rate=True, progress_cb=report_inner)
-                            fields = self._compact_temporal_fields(result)
+                            fields = self._block_fields(
+                                case_index, frame, window, span, None, should_stop=should_stop)
                             self._save_temporal_disk(
                                 case, frame, window, span, fields, strict=True)
                         done += 1
@@ -759,7 +752,7 @@ class ParametricSweep:
 
     @staticmethod
     def _temporal_cache_path(case: ParametricCase) -> Path:
-        return case.path.with_name(case.path.stem + ".temporal.h5")
+        return case.path.with_name(case.path.stem + ".mean2.temporal.h5")
 
     @staticmethod
     def _temporal_field_ready(group: h5py.Group, name: str) -> bool:

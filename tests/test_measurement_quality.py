@@ -77,3 +77,43 @@ def test_tap_seed_and_zero_delta_zoom():
                                   Qt.ScrollPhase.ScrollEnd, False))
     assert canvas.view_state() == state
     canvas.close()
+
+
+def test_saved_noise_range_requires_disjoint_complete_spans():
+    from strainx.core.noise_floor import parse_pairs
+    with pytest.raises(ValueError, match="complete measurement"):
+        parse_pairs("2-3", 4, (2,))
+    app = QApplication.instance() or QApplication([])
+    calls = []
+    def read(case, i):
+        calls.append(i)
+        return np.full((3, 3), i, dtype=float)
+    report = QualityReport(None, "Velocity", "px/s", ["span 2"], 2, 6, read,
+                           unloaded=(1, 2), interval=lambda case, i: (i, i+1))
+    report.saved.click()
+    assert "overlaps" in report.status.text()
+    report.pair.setValue(4)
+    calls.clear()
+    report.saved.click()
+    assert calls == [3, 1]
+    assert "100.0% above floor" in report.status.text()
+    report.close()
+
+
+def test_roi_backspace_removes_one_vertex_and_click_does_not_seed():
+    from strainx.ui.image_canvas import ImageCanvas, ROITool
+    app = QApplication.instance() or QApplication([])
+    c = ImageCanvas()
+    c.resize(500, 400)
+    c.set_image(np.zeros((80, 100)))
+    c.set_roi_mask(np.ones((80, 100), bool))
+    c.set_tool(ROITool.RECTANGLE)
+    QTest.mouseClick(c, Qt.MouseButton.LeftButton, pos=QPoint(100,100))
+    QTest.mouseClick(c, Qt.MouseButton.RightButton, pos=QPoint(110,110))
+    assert c._seed_xy is None and not c.can_undo()
+    c.set_tool(ROITool.POLYLINE)
+    for x in [90, 140, 190]:
+        QTest.mouseClick(c, Qt.MouseButton.LeftButton, pos=QPoint(x, 100))
+    QTest.keyClick(c, Qt.Key.Key_Backspace)
+    assert len(c._poly_pts) == 2 and c.roi_mask.all()
+    c.close()

@@ -20,7 +20,7 @@ from PyQt6.QtCore import QPointF, Qt
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDialogButtonBox, QLabel, QProgressBar,
+    QApplication, QCheckBox, QDialogButtonBox, QLabel, QProgressBar, QPushButton,
 )
 
 from strainx.core.units import Calibration
@@ -61,16 +61,26 @@ class ImportCalibrationUITests(unittest.TestCase):
 
         canvas.close()
 
-    def test_welcome_page_uses_textual_source_cards_without_emoji(self):
+    def test_welcome_sources_and_reference_preview(self):
         wizard = SimpleNamespace(analysis=SimpleNamespace(), go_roi=lambda: None)
         page = WelcomePage(wizard)
         text = " ".join(label.text() for label in page.findChildren(QLabel))
         for emoji in ("🎬", "🖼", "🗄", "🗄️"):
             self.assertNotIn(emoji, text)
-        self.assertIn("RECORDING", text)
-        self.assertIn("SEQUENCE", text)
-        self.assertIn("SESSION", text)
-        self.assertEqual(page._next_btn.text(), "Continue to ROI")
+        commands = {b.text() for b in page.findChildren(QPushButton)}
+        self.assertTrue({"Open video…", "Open image sequence…", "Open HDF5…"} <= commands)
+        self.assertFalse(page._next_btn.isEnabled())
+        wizard.analysis.calibration = Calibration()
+        wizard.analysis._ref_image = np.full((30, 40), 0.5, dtype=np.float32)
+        page._update_status("frames/ref.png", ["a.png", "b.png"], 100)
+        self.assertEqual(page._status_ref.text(), "ref.png")
+        self.assertEqual(page._status_def.text(), "2")
+        self.assertIn("100 fps", page._status_fps.text())
+        self.assertTrue(page._next_btn.isEnabled())
+        self.assertFalse(page._preview.pixmap().isNull())
+        page.reset_page()
+        self.assertTrue(page._preview.pixmap().isNull())
+        self.assertFalse(page._next_btn.isEnabled())
         page.close()
 
     def test_welcome_status_labels_have_transparent_backgrounds(self):
@@ -189,7 +199,7 @@ class ImportCalibrationUITests(unittest.TestCase):
         page.on_enter()
         self.assertEqual(
             (page._field_radius.width(), page._field_radius.height()),
-            (270, 48))
+            (254, 48))
         wizard.analysis_mode = None
 
         page._support.setCurrentIndex(page._support.findData(.5))
@@ -467,15 +477,16 @@ class ImportCalibrationUITests(unittest.TestCase):
         with patch.object(analysis, "save_settings"):
             page._cb_dynamic.setCurrentText("Enabled")
             self.assertEqual(analysis.params.dynamic_roi, "Layers")
-            self.assertIn("Dynamic ROI", page._next_btn.text())
+            self.assertEqual(page._next_btn.text(), "Set strain origin")
             page._cb_dynamic.setCurrentText("Disabled")
             self.assertEqual(analysis.params.dynamic_roi, "None")
-            self.assertIn("Parameters", page._next_btn.text())
-        self.assertFalse(page._next_btn.isEnabled())
+            self.assertEqual(page._next_btn.text(), "Set strain origin")
+        self.assertTrue(page._next_btn.isEnabled())
         self.assertTrue(page._tool_btns[ROITool.RECTANGLE].isChecked())
         self.assertEqual(page._canvas._tool, ROITool.RECTANGLE)
 
-        page._origin_channel_btn.click()
+        page._next_btn.click()
+        self.assertFalse(page._next_btn.isEnabled())
         self.assertEqual(page._canvas._tool, ROITool.POLYLINE)
         self.assertFalse(page._tool_btns[ROITool.POLYLINE].isHidden())
         self.assertTrue(page._tool_btns[ROITool.RECTANGLE].isHidden())
